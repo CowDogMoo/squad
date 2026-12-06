@@ -319,7 +319,7 @@ variables, or config file.
 | Provider | Status | Base URL | API Key | Notes |
 | ---------------------- | --------- | --------------------------------------------- | -------- | -------------------------------------------- |
 | OpenAI | supported | `https://api.openai.com/v1` (default) | required | Supports `--api-type azure` for Azure OpenAI |
-| OpenAI Responses | supported | `https://api.openai.com/v1` (default) | required | Uses the Responses API instead of Chat Completions |
+| OpenAI Responses | supported | `https://api.openai.com/v1` (default) | required | Uses the Responses API instead of Chat Completions; remote base URLs require HTTPS |
 | Anthropic | supported | `https://api.anthropic.com/v1` | required | Claude models via LangChainGo |
 | Google AI | supported | Google AI endpoints | required | Gemini models via LangChainGo |
 | Ollama | supported | `http://localhost:11434/v1` (default) | optional | Local models; use `--num-ctx` for context size |
@@ -332,6 +332,13 @@ variables, or config file.
 ```bash
 squad run --agent go-review --provider openai --model gpt-4.1-mini
 ```
+
+The Responses API path (`--provider openai-responses`, or `--provider openai`
+with a reasoning model matching `model.reasoning_prefixes` such as `gpt-5*`)
+uses `openai-go` v4 and requires HTTPS for remote endpoints. A remote `http://`
+base URL configured via `--base-url`, `provider.base_url`, or `OPENAI_BASE_URL`
+is rejected; plaintext `http://` is permitted only for direct loopback endpoints
+(`localhost`, `127.0.0.1`, `[::1]`).
 
 ### Anthropic
 
