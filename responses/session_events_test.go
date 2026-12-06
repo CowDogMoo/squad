@@ -14,7 +14,7 @@ import (
 	"github.com/cowdogmoo/squad/executor"
 	"github.com/cowdogmoo/squad/session"
 	"github.com/cowdogmoo/squad/tools"
-	oairesponses "github.com/openai/openai-go/v3/responses"
+	oairesponses "github.com/openai/openai-go/v4/responses"
 )
 
 type loggedEvent struct {
