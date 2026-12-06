@@ -18,6 +18,7 @@ import (
 	"github.com/cowdogmoo/squad/skill"
 	"github.com/cowdogmoo/squad/tools"
 	openai "github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 	oairesponses "github.com/openai/openai-go/v4/responses"
 	"github.com/tmc/langchaingo/llms"
 )
@@ -831,25 +832,29 @@ func TestRequestFinal(t *testing.T) {
 
 func TestRunWithToolsErrors(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(t *testing.T) *httptest.Server
+		name        string
+		setup       func(t *testing.T, hits *atomic.Int32) *httptest.Server
+		wantMinHits int32
+		wantErrSubs []string
 	}{
 		{
 			name: "initial request error",
-			setup: func(t *testing.T) *httptest.Server {
+			setup: func(t *testing.T, hits *atomic.Int32) *httptest.Server {
 				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
 					w.WriteHeader(http.StatusInternalServerError)
 					_, _ = w.Write([]byte("boom"))
 				}))
 			},
+			wantMinHits: 1,
+			wantErrSubs: []string{"responses API call failed", "500"},
 		},
 		{
 			name: "resolve pending error",
-			setup: func(t *testing.T) *httptest.Server {
-				callCount := int32(0)
+			setup: func(t *testing.T, hits *atomic.Int32) *httptest.Server {
 				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					count := atomic.AddInt32(&callCount, 1)
-					if count == 3 {
+					count := hits.Add(1)
+					if count >= 3 {
 						w.WriteHeader(http.StatusInternalServerError)
 						_, _ = w.Write([]byte("boom"))
 						return
@@ -882,11 +887,14 @@ func TestRunWithToolsErrors(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(payload)
 				}))
 			},
+			wantMinHits: 3,
+			wantErrSubs: []string{"resolve pending calls failed", "500"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := tt.setup(t)
+			var hits atomic.Int32
+			server := tt.setup(t, &hits)
 			defer server.Close()
 
 			td := t.TempDir()
@@ -914,8 +922,159 @@ func TestRunWithToolsErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error")
 			}
+			if got := hits.Load(); got < tt.wantMinHits {
+				t.Fatalf("server hits = %d, want >= %d (err = %v)", got, tt.wantMinHits, err)
+			}
+			for _, sub := range tt.wantErrSubs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), sub)
+				}
+			}
 		})
 	}
+}
+
+func TestIsLoopbackHTTPURL(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"localhost with port", "http://localhost:8080/v1", true},
+		{"localhost uppercase", "HTTP://LOCALHOST/v1", true},
+		{"ipv4 loopback", "http://127.0.0.1:8080/v1", true},
+		{"ipv4 loopback range", "http://127.0.0.2/v1", true},
+		{"ipv6 loopback", "http://[::1]:8080/v1", true},
+		{"https localhost", "https://localhost:8080/v1", false},
+		{"https ipv4 loopback", "https://127.0.0.1:8080/v1", false},
+		{"https remote", "https://api.example.com/v1", false},
+		{"http remote domain", "http://api.example.com/v1", false},
+		{"http localhost subdomain", "http://localhost.example.com/v1", false},
+		{"http remote ip", "http://192.0.2.10:8000/v1", false},
+		{"opaque http", "http:localhost:8080", false},
+		{"empty", "", false},
+		{"malformed", "://bad", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isLoopbackHTTPURL(tt.raw); got != tt.want {
+				t.Fatalf("isLoopbackHTTPURL(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewClientHTTPTransportPolicy(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                  "resp-policy",
+			"object":              "response",
+			"created_at":          0,
+			"model":               "gpt-4o",
+			"parallel_tool_calls": false,
+			"temperature":         0,
+			"tool_choice":         "auto",
+			"tools":               []any{},
+			"top_p":               1,
+			"instructions":        "system",
+			"metadata":            map[string]any{},
+			"output": []map[string]any{
+				{
+					"id":     "msg-1",
+					"type":   "message",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []map[string]any{
+						{"type": "output_text", "text": "ok"},
+					},
+				},
+			},
+		})
+	})
+
+	params := oairesponses.ResponseNewParams{
+		Model: "gpt-4o",
+		Input: oairesponses.ResponseNewParamsInputUnion{
+			OfString: openai.String("ping"),
+		},
+	}
+
+	t.Run("loopback http baseURL allowed", func(t *testing.T) {
+		server := httptest.NewServer(okHandler)
+		defer server.Close()
+
+		client := newClient("synthetic-key", server.URL, "")
+		resp, err := client.Responses.New(context.Background(), params, option.WithMaxRetries(0))
+		if err != nil {
+			t.Fatalf("expected loopback http baseURL to succeed, got error: %v", err)
+		}
+		if resp.OutputText() != "ok" {
+			t.Fatalf("OutputText() = %q, want %q", resp.OutputText(), "ok")
+		}
+	})
+
+	t.Run("loopback http OPENAI_BASE_URL allowed when baseURL empty", func(t *testing.T) {
+		server := httptest.NewServer(okHandler)
+		defer server.Close()
+
+		t.Setenv("OPENAI_BASE_URL", server.URL)
+		client := newClient("synthetic-key", "", "")
+		resp, err := client.Responses.New(context.Background(), params, option.WithMaxRetries(0))
+		if err != nil {
+			t.Fatalf("expected loopback OPENAI_BASE_URL to succeed, got error: %v", err)
+		}
+		if resp.OutputText() != "ok" {
+			t.Fatalf("OutputText() = %q, want %q", resp.OutputText(), "ok")
+		}
+	})
+
+	t.Run("remote http baseURL refused with v4 HTTPS error", func(t *testing.T) {
+		client := newClient("synthetic-key", "http://api.example.com/v1", "")
+		_, err := client.Responses.New(context.Background(), params, option.WithMaxRetries(0))
+		if err == nil || !strings.Contains(err.Error(), "authenticated requests require HTTPS") {
+			t.Fatalf("expected v4 HTTPS error for remote http baseURL, got: %v", err)
+		}
+	})
+
+	t.Run("explicit remote http baseURL ignores loopback OPENAI_BASE_URL", func(t *testing.T) {
+		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:18080/v1")
+		client := newClient("synthetic-key", "http://api.example.com/v1", "")
+		_, err := client.Responses.New(context.Background(), params, option.WithMaxRetries(0))
+		if err == nil || !strings.Contains(err.Error(), "authenticated requests require HTTPS") {
+			t.Fatalf("expected v4 HTTPS error when explicit remote baseURL overrides loopback OPENAI_BASE_URL, got: %v", err)
+		}
+	})
+
+	t.Run("remote http OPENAI_BASE_URL refused with v4 HTTPS error", func(t *testing.T) {
+		t.Setenv("OPENAI_BASE_URL", "http://api.example.com/v1")
+		client := newClient("synthetic-key", "", "")
+		_, err := client.Responses.New(context.Background(), params, option.WithMaxRetries(0))
+		if err == nil || !strings.Contains(err.Error(), "authenticated requests require HTTPS") {
+			t.Fatalf("expected v4 HTTPS error for remote OPENAI_BASE_URL, got: %v", err)
+		}
+	})
+
+	t.Run("https baseURL unchanged", func(t *testing.T) {
+		server := httptest.NewTLSServer(okHandler)
+		defer server.Close()
+
+		client := newClient("synthetic-key", server.URL, "")
+		resp, err := client.Responses.New(
+			context.Background(),
+			params,
+			option.WithHTTPClient(server.Client()),
+			option.WithMaxRetries(0),
+		)
+		if err != nil {
+			t.Fatalf("expected https baseURL to succeed, got error: %v", err)
+		}
+		if resp.OutputText() != "ok" {
+			t.Fatalf("OutputText() = %q, want %q", resp.OutputText(), "ok")
+		}
+	})
 }
 
 func TestRequestFinalBudgetExceeded(t *testing.T) {

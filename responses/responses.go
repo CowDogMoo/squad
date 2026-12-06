@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -216,10 +219,36 @@ func newClient(apiKey, baseURL, organization string) openai.Client {
 	if organization != "" {
 		clientOpts = append(clientOpts, option.WithOrganization(organization))
 	}
+	effectiveBaseURL := baseURL
 	if baseURL != "" {
 		clientOpts = append(clientOpts, option.WithBaseURL(baseURL))
+	} else {
+		effectiveBaseURL = os.Getenv("OPENAI_BASE_URL")
+	}
+	if isLoopbackHTTPURL(effectiveBaseURL) {
+		clientOpts = append(clientOpts, option.WithUnsafeAllowHTTP())
 	}
 	return openai.NewClient(clientOpts...)
+}
+
+// isLoopbackHTTPURL reports whether raw is a plaintext http:// URL pointing at
+// localhost or a literal loopback IP address. OpenAI Go SDK v4 rejects
+// authenticated HTTP requests unless option.WithUnsafeAllowHTTP is set, which
+// itself permits only direct loopback endpoints.
+func isLoopbackHTTPURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.Opaque != "" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func toolLoop(ctx context.Context, client openai.Client, resp *oairesponses.Response, handlers map[string]tools.Handler, rc *Config, maxIter, editDeadline int, m *metrics.Metrics) (*oairesponses.Response, string, error) {
