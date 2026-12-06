@@ -17,8 +17,8 @@ import (
 	"github.com/cowdogmoo/squad/metrics"
 	"github.com/cowdogmoo/squad/skill"
 	"github.com/cowdogmoo/squad/tools"
-	openai "github.com/openai/openai-go/v3"
-	oairesponses "github.com/openai/openai-go/v3/responses"
+	openai "github.com/openai/openai-go/v4"
+	oairesponses "github.com/openai/openai-go/v4/responses"
 	"github.com/tmc/langchaingo/llms"
 )
 
