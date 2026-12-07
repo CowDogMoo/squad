@@ -1,10 +1,15 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+
+	"go.opentelemetry.io/otel/sdk/resource"
 )
 
 func TestInitIDsOnlyWhenNoEndpoint(t *testing.T) {
@@ -81,18 +86,33 @@ func TestStripScheme(t *testing.T) {
 }
 
 func TestInitWithEndpoint(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		payload []byte
+	)
 	// Start a test HTTP server to act as an OTLP collector.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("failed to read OTLP request body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		payload = append(payload, body...)
+		mu.Unlock()
 		// Accept any OTLP request and return success.
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
 
-	// Clear env vars so the endpoint comes solely from the argument.
+	// Clear env vars so the endpoint and wire format come solely from defaults and the argument.
 	for _, key := range []string{
 		"OTEL_EXPORTER_OTLP_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_INSECURE",
+		"OTEL_EXPORTER_OTLP_COMPRESSION",
+		"OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
 	} {
 		t.Setenv(key, "")
 	}
@@ -114,6 +134,16 @@ func TestInitWithEndpoint(t *testing.T) {
 	// Shutdown should flush without error.
 	if err := shutdown(ctx); err != nil {
 		t.Fatalf("shutdown() returned error: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]byte(nil), payload...)
+	mu.Unlock()
+	if !bytes.Contains(got, []byte("test-svc")) {
+		t.Errorf("exported OTLP payload missing service.name %q", "test-svc")
+	}
+	if wantSchema := resource.Default().SchemaURL(); wantSchema != "" && !bytes.Contains(got, []byte(wantSchema)) {
+		t.Errorf("exported OTLP payload missing default resource schema URL %q", wantSchema)
 	}
 }
 
