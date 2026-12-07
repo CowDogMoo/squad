@@ -20,7 +20,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -74,10 +74,12 @@ func Init(ctx context.Context, serviceName, endpoint string) (shutdown func(cont
 		return nil, fmt.Errorf("failed to create OTLP trace exporter: %w", err)
 	}
 
+	// Leave the override resource schemaless so Merge inherits
+	// resource.Default()'s schema URL instead of conflicting when the SDK
+	// bumps its bundled semconv version.
 	res, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
+		resource.NewSchemaless(
 			semconv.ServiceNameKey.String(serviceName),
 		),
 	)
