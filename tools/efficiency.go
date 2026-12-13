@@ -307,21 +307,7 @@ func (pe *PhaseEnforcer) ConfirmEdit(toolCalls []llms.ToolCall, results map[stri
 	if pe == nil || pe.editSeen {
 		return
 	}
-	for _, tc := range toolCalls {
-		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
-			continue
-		}
-		result, ok := results[tc.ID]
-		if !ok {
-			continue
-		}
-		if strings.HasPrefix(result, "error:") ||
-			strings.Contains(result, "text not found") {
-			continue
-		}
-		pe.editSeen = true
-		return
-	}
+	pe.editSeen = hasSuccessfulEdit(toolCalls, results)
 }
 
 // nudgeMessage returns an escalating nudge based on how many have been sent.

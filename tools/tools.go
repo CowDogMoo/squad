@@ -343,23 +343,7 @@ func (e *EditEnforcer) ConfirmEdit(toolCalls []llms.ToolCall, results map[string
 	if e == nil || e.editSeen {
 		return
 	}
-	for _, tc := range toolCalls {
-		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
-			continue
-		}
-		result, ok := results[tc.ID]
-		if !ok {
-			continue
-		}
-		// A result starting with "error:" or containing "text not found"
-		// indicates a failed edit — don't count it.
-		if strings.HasPrefix(result, "error:") ||
-			strings.Contains(result, "text not found") {
-			continue
-		}
-		e.editSeen = true
-		return
-	}
+	e.editSeen = hasSuccessfulEdit(toolCalls, results)
 }
 
 // RunWithToolsConfig holds the configuration options for RunWithTools.
@@ -637,20 +621,28 @@ var budgetWarningThresholds = []float64{0.25, 0.50, 0.75}
 // injecting a progress-check message.
 const defaultPhaseNudgeIters = 3
 
-// hasSuccessfulEdit reports whether toolCalls include an edit tool whose
-// result indicates success.
+// hasSuccessfulEdit reports whether toolCalls include an edit tool that ran
+// and whose result indicates success. A call planToolCalls skipped did not run.
 func hasSuccessfulEdit(toolCalls []llms.ToolCall, results map[string]string) bool {
 	for _, tc := range toolCalls {
 		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
 			continue
 		}
-		result := results[tc.ID]
-		if !strings.HasPrefix(result, "error:") && !strings.Contains(result, "text not found") {
-			return true
+		result, ok := results[tc.ID]
+		if !ok || strings.HasPrefix(result, "error:") || strings.Contains(result, "text not found") ||
+			strings.HasPrefix(result, skippedDuplicatePrefix) || strings.HasPrefix(result, skippedTurnLimitPrefix) {
+			continue
 		}
+		return true
 	}
 	return false
 }
+
+// Result prefixes for calls planToolCalls answers without running.
+const (
+	skippedDuplicatePrefix = "[SKIPPED DUPLICATE]"
+	skippedTurnLimitPrefix = "[SKIPPED — TURN LIMIT]"
+)
 
 // extractToolNames collects tool names from tool calls.
 func extractToolNames(calls []llms.ToolCall) []string {
@@ -1592,14 +1584,14 @@ func planToolCalls(ctx context.Context, toolCalls []llms.ToolCall) ([]llms.Conte
 			parts[i] = llms.ToolCallResponse{
 				ToolCallID: tc.ID,
 				Name:       tc.FunctionCall.Name,
-				Content:    fmt.Sprintf("[SKIPPED DUPLICATE] Not run: identical call %s already ran earlier in this turn.", label),
+				Content:    fmt.Sprintf("%s Not run: identical call %s already ran earlier in this turn.", skippedDuplicatePrefix, label),
 			}
 		case len(runIndices) >= maxToolCallsPerTurn:
 			skippedCap = append(skippedCap, label)
 			parts[i] = llms.ToolCallResponse{
 				ToolCallID: tc.ID,
 				Name:       tc.FunctionCall.Name,
-				Content:    fmt.Sprintf("[SKIPPED — TURN LIMIT] Not run: turn exceeded the %d-tool-call limit; skipped %s. Issue remaining distinct calls on a later turn if still needed.", maxToolCallsPerTurn, label),
+				Content:    fmt.Sprintf("%s Not run: turn exceeded the %d-tool-call limit; skipped %s. Issue remaining distinct calls on a later turn if still needed.", skippedTurnLimitPrefix, maxToolCallsPerTurn, label),
 			}
 		default:
 			seen[sig] = true

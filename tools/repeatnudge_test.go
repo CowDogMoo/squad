@@ -154,6 +154,15 @@ func TestToolLoopRepeatNudgeOnALoop(t *testing.T) {
 				toolCallResp("e", "Bash", `{"command":"`+command+`"}`),
 			},
 			wantRan: loopMaxRepeats, wantSeen: repeatNudgeMessage},
+		{name: "a failed edit with its skipped duplicate does not lift the block", nudges: 1, repeats: loopMaxRepeats,
+			after: []*llms.ContentResponse{
+				{Choices: []*llms.ContentChoice{{ToolCalls: []llms.ToolCall{
+					{ID: "w-0", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Edit", Arguments: `{"path":"missing.txt","old":"a","new":"b"}`}},
+					{ID: "w-1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Edit", Arguments: `{"path":"missing.txt","old":"a","new":"b"}`}},
+				}}}},
+				toolCallResp("e", "Bash", `{"command":"`+command+`"}`),
+			},
+			wantRan: loopMaxRepeats, wantSeen: repeatNudgeMessage},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
