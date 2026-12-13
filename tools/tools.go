@@ -637,23 +637,19 @@ var budgetWarningThresholds = []float64{0.25, 0.50, 0.75}
 // injecting a progress-check message.
 const defaultPhaseNudgeIters = 3
 
-// resetCacheStreakOnEdit resets the ReadCache streak counter when a tool
-// iteration includes a successful edit.
-func resetCacheStreakOnEdit(ctx context.Context, toolCalls []llms.ToolCall, results map[string]string) {
-	rc := GetReadCache(ctx)
-	if rc == nil {
-		return
-	}
+// hasSuccessfulEdit reports whether toolCalls include an edit tool whose
+// result indicates success.
+func hasSuccessfulEdit(toolCalls []llms.ToolCall, results map[string]string) bool {
 	for _, tc := range toolCalls {
 		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
 			continue
 		}
 		result := results[tc.ID]
 		if !strings.HasPrefix(result, "error:") && !strings.Contains(result, "text not found") {
-			rc.ResetStreak()
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // extractToolNames collects tool names from tool calls.
@@ -669,18 +665,18 @@ func extractToolNames(calls []llms.ToolCall) []string {
 
 // injectPhaseNudge checks the phase enforcer and attaches a nudge to the
 // turn's tool feedback if needed.
-func injectPhaseNudge(ctx context.Context, llm llms.Model, provider string, pe *PhaseEnforcer, toolNames []string, messages []llms.MessageContent, iteration int) []llms.MessageContent {
+func injectPhaseNudge(ctx context.Context, llm llms.Model, pe *PhaseEnforcer, toolNames []string, messages []llms.MessageContent, iteration int) []llms.MessageContent {
 	nudge := pe.ObserveTools(toolNames)
 	if nudge == "" {
 		return messages
 	}
 	logging.InfoContext(ctx, "injecting phase nudge at iteration %d", iteration)
-	return appendFeedback(llm, provider, messages, nudge)
+	return appendFeedback(llm, messages, nudge)
 }
 
 // injectBudgetWarnings checks budget thresholds and attaches warning feedback
 // to the turn's tool results.
-func injectBudgetWarnings(ctx context.Context, llm llms.Model, provider string, m *metrics.Metrics, warned []bool, messages []llms.MessageContent) []llms.MessageContent {
+func injectBudgetWarnings(ctx context.Context, llm llms.Model, m *metrics.Metrics, warned []bool, messages []llms.MessageContent) []llms.MessageContent {
 	if m == nil || m.MaxCost <= 0 {
 		return messages
 	}
@@ -694,7 +690,7 @@ func injectBudgetWarnings(ctx context.Context, llm llms.Model, provider string, 
 		remaining := m.RemainingBudget()
 		msg := budgetWarningMessage(pctInt, remaining, !EditsExpected(ctx))
 		logging.InfoContext(ctx, "injecting budget warning at %d%% (remaining=$%.4f)", pctInt, remaining)
-		messages = appendFeedback(llm, provider, messages, msg)
+		messages = appendFeedback(llm, messages, msg)
 	}
 	return messages
 }
@@ -739,6 +735,7 @@ func initToolLoopEnforcers(ctx context.Context, editDeadline int) (context.Conte
 // postExecutionResult holds the outcome of post-execution tracking.
 type postExecutionResult struct {
 	newFilesRead bool
+	edited       bool
 	stuck        bool
 }
 
@@ -748,7 +745,10 @@ func trackPostExecution(ctx context.Context, messages []llms.MessageContent, mer
 	toolResults := extractToolResults(messages)
 	editEnforcer.ConfirmEdit(mergedToolCalls, toolResults)
 	phaseEnforcer.ConfirmEdit(mergedToolCalls, toolResults)
-	resetCacheStreakOnEdit(ctx, mergedToolCalls, toolResults)
+	edited := hasSuccessfulEdit(mergedToolCalls, toolResults)
+	if rc := GetReadCache(ctx); edited && rc != nil {
+		rc.ResetStreak()
+	}
 
 	grace.checkEditFailure(ctx, mergedToolCalls, toolResults)
 	grace.tryReenableReads(ctx, editEnforcer)
@@ -763,7 +763,7 @@ func trackPostExecution(ctx context.Context, messages []llms.MessageContent, mer
 	}
 
 	loopDetector.Record(mergedToolCalls, toolResults)
-	return postExecutionResult{newFilesRead: newFilesRead, stuck: loopDetector.Stuck()}
+	return postExecutionResult{newFilesRead: newFilesRead, edited: edited, stuck: loopDetector.Stuck()}
 }
 
 // textNudgeMessage answers a reply that has text but no tool call when
@@ -797,10 +797,7 @@ type ToolRoleNudger interface {
 
 // acceptsToolRoleNudge reports whether unpaired mid-loop feedback can be sent
 // as a tool-role message without violating the provider's wire contract.
-func acceptsToolRoleNudge(llm llms.Model, provider string) bool {
-	if strings.EqualFold(strings.TrimSpace(provider), "ollama") {
-		return true
-	}
+func acceptsToolRoleNudge(llm llms.Model) bool {
 	nudger, ok := llm.(ToolRoleNudger)
 	return ok && nudger.ToolRoleNudges()
 }
@@ -810,7 +807,7 @@ func acceptsToolRoleNudge(llm llms.Model, provider string) bool {
 // result, feedback is appended to a copy of the trailing ToolCallResponse;
 // otherwise providers that accept unpaired tool-role feedback receive a
 // tool-role message, and strict call-ID providers fall back to Human.
-func appendFeedback(llm llms.Model, provider string, messages []llms.MessageContent, feedback string) []llms.MessageContent {
+func appendFeedback(llm llms.Model, messages []llms.MessageContent, feedback string) []llms.MessageContent {
 	if n := len(messages); n > 0 && messages[n-1].Role == llms.ChatMessageTypeTool {
 		last := messages[n-1]
 		for j := len(last.Parts) - 1; j >= 0; j-- {
@@ -830,7 +827,7 @@ func appendFeedback(llm llms.Model, provider string, messages []llms.MessageCont
 			return out
 		}
 	}
-	if len(messages) > 0 && acceptsToolRoleNudge(llm, provider) {
+	if len(messages) > 0 && acceptsToolRoleNudge(llm) {
 		return append(messages, llms.MessageContent{
 			Role:  llms.ChatMessageTypeTool,
 			Parts: []llms.ContentPart{llms.ToolCallResponse{Content: feedback}},
@@ -908,7 +905,7 @@ type loopState struct {
 	loopDetector  LoopDetector
 	nudge         textNudger
 	repeatNudges  int            // repeat nudges sent, shared by both repeat limits
-	blocked       map[string]int // callsKeys blocked for the rest of this pass -> hits
+	blocked       map[string]int // callsKeys blocked until a successful edit -> hits
 	editEnforcer  *EditEnforcer
 	phaseEnforcer *PhaseEnforcer
 	budgetWarned  []bool
@@ -989,7 +986,7 @@ func (st *loopState) iterate(turn *activity.Turn, messages []llms.MessageContent
 		if st.nudge.allow(st.cfg.TextNudges, mergedContent, i+1 < st.maxIter) {
 			logging.InfoContext(ctx, "model replied without a tool call in %s; asking it to continue or finish (nudge %d of %d)", iterDuration.Round(time.Millisecond), st.nudge.used, st.cfg.TextNudges)
 			messages = appendAIMessage(messages, mergedContent, mergedThinking)
-			messages = appendFeedback(st.llm, st.cfg.Provider, messages, textNudgeMessage)
+			messages = appendFeedback(st.llm, messages, textNudgeMessage)
 			return messages, stepResult{kind: stepNext}
 		}
 		logging.InfoContext(ctx, "model returned final response in %s (no tool calls)", iterDuration.Round(time.Millisecond))
@@ -1044,13 +1041,16 @@ func (st *loopState) runTools(ctx context.Context, messages []llms.MessageConten
 
 	postResult := trackPostExecution(ctx, messages, mergedToolCalls, st.editEnforcer, st.phaseEnforcer, &st.loopDetector, st.grace, cacheSizeBefore)
 	if deadlineNotice != "" {
-		messages = appendFeedback(st.llm, st.cfg.Provider, messages, deadlineNotice)
+		messages = appendFeedback(st.llm, messages, deadlineNotice)
+	}
+	if postResult.edited {
+		st.blocked = nil
 	}
 	if postResult.stuck {
 		if st.repeatNudges < st.cfg.RepeatNudges {
 			st.repeatNudges++
 			logging.InfoContext(ctx, "loop detected: agent repeating identical tool calls with same results; telling it to move on (repeat nudge %d of %d)", st.repeatNudges, st.cfg.RepeatNudges)
-			messages = appendFeedback(st.llm, st.cfg.Provider, messages, loopNudgeMessage)
+			messages = appendFeedback(st.llm, messages, loopNudgeMessage)
 			st.loopDetector = LoopDetector{}
 			st.blockCalls(mergedToolCalls)
 			st.repeat = RepeatTracker{}
@@ -1069,9 +1069,9 @@ func (st *loopState) runTools(ctx context.Context, messages []llms.MessageConten
 	// Skip phase nudge when the agent read new files — that's
 	// discovery progress, not a read loop.
 	if !postResult.newFilesRead {
-		messages = injectPhaseNudge(ctx, st.llm, st.cfg.Provider, st.phaseEnforcer, toolNames, messages, i)
+		messages = injectPhaseNudge(ctx, st.llm, st.phaseEnforcer, toolNames, messages, i)
 	}
-	messages = injectBudgetWarnings(ctx, st.llm, st.cfg.Provider, m, st.budgetWarned, messages)
+	messages = injectBudgetWarnings(ctx, st.llm, m, st.budgetWarned, messages)
 	messages = rollingCompact(ctx, messages, i)
 	messages = compactMessages(ctx, messages, m)
 	return messages, stepResult{kind: stepNext}
@@ -1263,13 +1263,12 @@ func extractThinkingParts(choices []*llms.ContentChoice) []llms.ThinkingContent 
 // providerMessages filters out ThinkingContent parts that a non-Ollama
 // LangChain provider cannot serialize on outbound requests (openai/googleai
 // do not map ThinkingContent, and anthropic rejects unsigned thinking blocks
-// replayed across providers), while leaving messages intact for Ollama, tests,
-// and transcript persistence.
+// replayed across providers). Only Ollama receives every thinking part and
+// only anthropic keeps signed ones; any other provider, including an unset
+// one, gets none. Transcript persistence keeps the unfiltered messages.
 func providerMessages(provider string, messages []llms.MessageContent) []llms.MessageContent {
 	p := strings.ToLower(strings.TrimSpace(provider))
-	switch p {
-	case "openai", "openai-compat", "gemini", "google", "anthropic":
-	default:
+	if p == "ollama" {
 		return messages
 	}
 	keepSigned := p == "anthropic"
@@ -1361,16 +1360,17 @@ func toInt64(v any) int64 {
 func finishToolLoop(ctx context.Context, llm llms.Model, messages []llms.MessageContent, lastContent string, maxIter int, m *metrics.Metrics, callOpts []llms.CallOption, maxRetries int) (string, error) {
 	budgetExceeded := m != nil && m.BudgetExceeded()
 	provider := activity.RecorderFrom(ctx).Provider
+	history := slices.Clip(messages)
 
 	if budgetExceeded {
 		logging.InfoContext(ctx, "budget exceeded - making final summary call with tool_choice=none")
-		messages = appendFeedback(llm, provider, messages, "Your cost budget has been exhausted. Produce your final structured output now. Do NOT request any tool calls.")
+		messages = appendFeedback(llm, messages, "Your cost budget has been exhausted. Produce your final structured output now. Do NOT request any tool calls.")
 	} else {
 		logging.InfoContext(ctx, "tool loop ended after %d iterations, requesting final response with tool_choice=none", maxIter)
 		// Inject a message telling the model to produce its final output.
 		// Without this, the model often returns empty content because it was
 		// planning to continue working.
-		messages = appendFeedback(llm, provider, messages, "You have reached the maximum number of tool-calling iterations. Produce your final structured output now based on all the data you have collected. Do NOT request any tool calls.")
+		messages = appendFeedback(llm, messages, "You have reached the maximum number of tool-calling iterations. Produce your final structured output now based on all the data you have collected. Do NOT request any tool calls.")
 	}
 
 	finalOpts := make([]llms.CallOption, len(callOpts), len(callOpts)+1)
@@ -1390,8 +1390,7 @@ func finishToolLoop(ctx context.Context, llm llms.Model, messages []llms.Message
 		}
 		if response.Choices[0].Content != "" {
 			logging.InfoContext(ctx, "final call produced response (%d bytes)", len(response.Choices[0].Content))
-			messages = appendAIMessage(messages, response.Choices[0].Content, extractThinkingParts(response.Choices))
-			persistTranscript(ctx, messages)
+			persistTranscript(ctx, appendAIMessage(history, response.Choices[0].Content, extractThinkingParts(response.Choices)))
 			if budgetExceeded {
 				return response.Choices[0].Content, metrics.ErrBudgetExceeded
 			}

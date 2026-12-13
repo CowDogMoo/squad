@@ -26,9 +26,9 @@ func callsKey(calls []llms.ToolCall) string {
 	return sb.String()
 }
 
-// blockCalls records calls as blocked for the remainder of the current tool
-// loop pass so resending them later — even after running a different call in
-// between — answers without executing them.
+// blockCalls records calls as blocked so resending them later — even after
+// running a different call in between — answers without executing them. The
+// block lasts until a successful edit, which can change what the call returns.
 func (st *loopState) blockCalls(calls []llms.ToolCall) {
 	key := callsKey(calls)
 	if key == "" {
@@ -44,8 +44,8 @@ func (st *loopState) blockCalls(calls []llms.ToolCall) {
 
 // answerBlocked answers calls that resend any call batch blocked earlier in
 // this pass without running them, and reports whether it did. Blocked calls
-// stay blocked for the rest of the pass rather than clearing when another call
-// runs. Resending a blocked call loopMaxRepeats times stops the loop with
+// stay blocked when another call runs; only a successful edit lifts them.
+// Resending a blocked call loopMaxRepeats times stops the loop with
 // ErrLoopDetected.
 func (st *loopState) answerBlocked(ctx context.Context, messages []llms.MessageContent, content string, calls []llms.ToolCall, thinking ...llms.ThinkingContent) ([]llms.MessageContent, stepResult, bool) {
 	if len(st.blocked) == 0 {

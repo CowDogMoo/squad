@@ -142,6 +142,18 @@ func TestToolLoopRepeatNudgeOnALoop(t *testing.T) {
 				toolCallResp("e3", "Bash", `{"command":"`+command+`"}`),
 			},
 			wantLoop: true, wantRan: loopMaxRepeats},
+		{name: "a successful edit lifts the block so the call runs again", nudges: 1, repeats: loopMaxRepeats,
+			after: []*llms.ContentResponse{
+				toolCallResp("w", "Write", `{"path":"fix.txt","content":"fixed\n"}`),
+				toolCallResp("e", "Bash", `{"command":"`+command+`"}`),
+			},
+			wantRan: loopMaxRepeats + 1},
+		{name: "a failed edit does not lift the block", nudges: 1, repeats: loopMaxRepeats,
+			after: []*llms.ContentResponse{
+				toolCallResp("w", "Edit", `{"path":"missing.txt","old":"a","new":"b"}`),
+				toolCallResp("e", "Bash", `{"command":"`+command+`"}`),
+			},
+			wantRan: loopMaxRepeats, wantSeen: repeatNudgeMessage},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -378,5 +390,44 @@ func TestToolLoopLoopNudgeUsesToolFeedback(t *testing.T) {
 	}
 	if !strings.Contains(lastRequestText(llm), loopNudgeMessage) {
 		t.Fatalf("last request missing loopNudgeMessage")
+	}
+}
+
+// toolRoleLLM is a scripted model that, like the Ollama client, accepts
+// unpaired tool-role feedback.
+type toolRoleLLM struct{ *scriptedLLM }
+
+func (toolRoleLLM) ToolRoleNudges() bool { return true }
+
+// TestToolLoopTextNudgeRoleFollowsModel checks that a nudge after a reply with
+// no tool call goes out as tool-role feedback to a model that accepts it, as
+// Ollama does, and as a user message to one that does not, whatever provider
+// name the run carries.
+func TestToolLoopTextNudgeRoleFollowsModel(t *testing.T) {
+	t.Parallel()
+	for _, toolRole := range []bool{true, false} {
+		t.Run(fmt.Sprintf("tool role %v", toolRole), func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			handlers, _ := BuildHandlers(dir, nil, &executor.LocalExecutor{WorkingDir: dir})
+			scripted := &scriptedLLM{responses: []*llms.ContentResponse{textResp("thinking aloud"), textResp("final")}}
+			var llm llms.Model = scripted
+			want := llms.ChatMessageTypeHuman
+			if toolRole {
+				llm, want = toolRoleLLM{scripted}, llms.ChatMessageTypeTool
+			}
+			_, _, err, done := toolLoop(InitReadOnlyMode(context.Background()), llm, buildInitialMessages("sys", "user", false), handlers, 5, RunWithToolsConfig{Provider: "ollama", TextNudges: 1}, nil)
+			if err != nil || !done {
+				t.Fatalf("err=%v done=%v, want a clean finish", err, done)
+			}
+			last := scripted.msgs[len(scripted.msgs)-1]
+			nudge := last[len(last)-1]
+			if !strings.Contains(messageText(nudge), textNudgeMessage) {
+				t.Fatalf("last message %+v is not the nudge", nudge)
+			}
+			if nudge.Role != want {
+				t.Fatalf("nudge role = %s, want %s", nudge.Role, want)
+			}
+		})
 	}
 }

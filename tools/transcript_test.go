@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cowdogmoo/squad/executor"
@@ -280,8 +281,9 @@ func TestProviderMessagesFiltersUnsupportedThinking(t *testing.T) {
 		t.Fatalf("ollama must keep all thinking parts, got %#v", got)
 	}
 
-	// OpenAI / openai-compat / gemini strip all ThinkingContent parts.
-	for _, p := range []string{"openai", "openai-compat", "gemini"} {
+	// Every provider but ollama and anthropic, including an unset one, strips
+	// all ThinkingContent parts.
+	for _, p := range []string{"openai", "openai-compat", "gemini", ""} {
 		got := providerMessages(p, msgs)
 		if len(got[1].Parts) != 1 {
 			t.Fatalf("%s parts = %#v, want only TextContent", p, got[1].Parts)
@@ -296,5 +298,54 @@ func TestProviderMessagesFiltersUnsupportedThinking(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotAnthropic[1].Parts, wantSigned) {
 		t.Fatalf("anthropic parts = %#v, want %#v", gotAnthropic[1].Parts, wantSigned)
+	}
+}
+
+// TestFinishToolLoopTranscriptOmitsWrapUpInstruction checks that the
+// transcript saved after a wrap-up call holds the final answer and its
+// reasoning, but not the tool_choice=none instruction sent to get it, so a
+// resumed run is not told to stop calling tools.
+func TestFinishToolLoopTranscriptOmitsWrapUpInstruction(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger, err := session.New(t.TempDir(), "", "agent", "ollama", "qwen", "prompt")
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+	ctx := session.WithLogger(context.Background(), logger)
+
+	history := []llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "list files"}}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.ToolCall{ID: "c1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}}}},
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "c1", Name: "Bash", Content: "a.go"}}},
+	}
+	llm := &stubLLM{resp: &llms.ContentResponse{Choices: []*llms.ContentChoice{{
+		Content: "final answer", ReasoningContent: "one file is enough",
+	}}}}
+	out, err := finishToolLoop(ctx, llm, history, "", 1, nil, nil, 0)
+	if err != nil || out != "final answer" {
+		t.Fatalf("finishToolLoop = %q, %v", out, err)
+	}
+
+	saved, err := LoadTranscript(logger.Dir())
+	if err != nil {
+		t.Fatalf("LoadTranscript: %v", err)
+	}
+	var text strings.Builder
+	for _, msg := range saved {
+		text.WriteString(messageText(msg))
+	}
+	if strings.Contains(text.String(), "Do NOT request any tool calls") {
+		t.Fatalf("transcript holds the wrap-up instruction: %s", text.String())
+	}
+	if got := saved[len(saved)-1]; got.Role != llms.ChatMessageTypeAI ||
+		!reflect.DeepEqual(got.Parts, []llms.ContentPart{
+			llms.ThinkingContent{Thinking: "one file is enough"},
+			llms.TextContent{Text: "final answer"},
+		}) {
+		t.Fatalf("last saved message = %#v, want the final answer with its reasoning", got)
+	}
+	if !reflect.DeepEqual(saved[len(saved)-2], history[2]) {
+		t.Fatalf("trailing tool result = %#v, want it unchanged", saved[len(saved)-2])
 	}
 }
