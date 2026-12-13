@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"sort"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -45,10 +46,30 @@ func stepSignature(calls []llms.ToolCall, results map[string]string) string {
 		h.Write([]byte{0})
 		h.Write([]byte(tc.FunctionCall.Arguments))
 		h.Write([]byte{0})
-		h.Write([]byte(results[tc.ID]))
+		h.Write([]byte(canonicalToolResult(results[tc.ID])))
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// canonicalToolResult strips the rising consecutive-hit counter from read-cache
+// circuit-breaker notices before hashing so a stuck re-read loop produces the
+// same step signature on every turn instead of evading LoopDetector.
+func canonicalToolResult(result string) string {
+	if !strings.HasPrefix(result, readLoopDetectedPrefix) {
+		return result
+	}
+	rest := result[len(readLoopDetectedPrefix):]
+	idx := strings.Index(rest, readLoopDetectedStreakSuffix)
+	if idx <= 0 {
+		return result
+	}
+	for i := 0; i < idx; i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return result
+		}
+	}
+	return readLoopDetectedPrefix + rest[idx:]
 }
 
 // Record adds a step (tool calls + their results) to the detector's history.

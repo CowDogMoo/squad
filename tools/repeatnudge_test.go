@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,16 +75,35 @@ func TestToolLoopRepeatNudgeOnTheSameCall(t *testing.T) {
 		}
 	})
 
-	t.Run("the nudges run out", func(t *testing.T) {
+	t.Run("a repeat nudge blocks the repeated call so resending it never runs again", func(t *testing.T) {
 		t.Parallel()
-		_, done, ran, err := repeatLoop(t, 1, countingCommand, 2*maxSameToolRepeat, textResp("moved on"))
-		if done || err == nil {
-			t.Fatalf("a second run of repeats must end the loop, err=%v done=%v", err, done)
+		_, done, ran, err := repeatLoop(t, 2, countingCommand, maxSameToolRepeat+loopMaxRepeats, textResp("moved on"))
+		if done || !errors.Is(err, ErrLoopDetected) {
+			t.Fatalf("resending a repeat-nudged call must stop with ErrLoopDetected, err=%v done=%v", err, done)
 		}
-		if ran != 2*maxSameToolRepeat-2 {
-			t.Fatalf("the call ran %d times, want %d", ran, 2*maxSameToolRepeat-2)
+		if ran != maxSameToolRepeat-1 {
+			t.Fatalf("the call ran %d times, want %d: a repeat-tracker nudge must block the call", ran, maxSameToolRepeat-1)
 		}
 	})
+
+	t.Run("the nudges run out on a second distinct repeated call", testRepeatNudgesRunOutOnSecondCall)
+}
+
+func testRepeatNudgesRunOutOnSecondCall(t *testing.T) {
+	t.Parallel()
+	const secondCommand = `echo y >> runs.txt; wc -l < runs.txt`
+	var secondBatch []*llms.ContentResponse
+	for i := 0; i < maxSameToolRepeat; i++ {
+		secondBatch = append(secondBatch, toolCallResp("s", "Bash", `{"command":"`+secondCommand+`"}`))
+	}
+	secondBatch = append(secondBatch, textResp("moved on"))
+	_, done, ran, err := repeatLoop(t, 1, countingCommand, maxSameToolRepeat, secondBatch...)
+	if done || err == nil {
+		t.Fatalf("a second run of repeats after nudges are spent must end the loop, err=%v done=%v", err, done)
+	}
+	if ran != 2*(maxSameToolRepeat-1) {
+		t.Fatalf("the two calls ran %d times total, want %d", ran, 2*(maxSameToolRepeat-1))
+	}
 }
 
 func TestToolLoopRepeatNudgeOnALoop(t *testing.T) {
@@ -108,12 +128,20 @@ func TestToolLoopRepeatNudgeOnALoop(t *testing.T) {
 			wantRan: loopMaxRepeats, wantSeen: repeatNudgeMessage},
 		{name: "resending the blocked call ends the loop", nudges: 2, repeats: 2 * loopMaxRepeats,
 			wantLoop: true, wantRan: loopMaxRepeats},
-		{name: "a different call lifts the block", nudges: 1, repeats: loopMaxRepeats,
+		{name: "a different call does not lift the block", nudges: 1, repeats: loopMaxRepeats,
 			after: []*llms.ContentResponse{
 				toolCallResp("d", "Bash", `{"command":"echo other"}`),
 				toolCallResp("e", "Bash", `{"command":"`+command+`"}`),
 			},
-			wantRan: loopMaxRepeats + 1},
+			wantRan: loopMaxRepeats, wantSeen: repeatNudgeMessage},
+		{name: "A A A B A A A stays blocked and ends the loop", nudges: 2, repeats: loopMaxRepeats,
+			after: []*llms.ContentResponse{
+				toolCallResp("d", "Bash", `{"command":"echo other"}`),
+				toolCallResp("e1", "Bash", `{"command":"`+command+`"}`),
+				toolCallResp("e2", "Bash", `{"command":"`+command+`"}`),
+				toolCallResp("e3", "Bash", `{"command":"`+command+`"}`),
+			},
+			wantLoop: true, wantRan: loopMaxRepeats},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,5 +197,186 @@ func TestCallsKey(t *testing.T) {
 	}
 	if callsKey([]llms.ToolCall{{}}) != "" {
 		t.Fatal("a call without a function call must give an empty key")
+	}
+}
+
+// TestToolLoopMultiCallRepeatStopsFlood checks Gap 1a: RepeatTracker counts
+// repeated multi-call turns instead of resetting when len(calls) > 1.
+func TestToolLoopMultiCallRepeatStopsFlood(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	handlers, _ := BuildHandlers(dir, nil, &executor.LocalExecutor{WorkingDir: dir})
+
+	multiTurn := func(step int) *llms.ContentResponse {
+		return &llms.ContentResponse{Choices: []*llms.ContentChoice{{
+			ToolCalls: []llms.ToolCall{
+				{
+					ID:           fmt.Sprintf("a-%d", step),
+					Type:         "function",
+					FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"echo a >> runs.txt; wc -l < runs.txt"}`},
+				},
+				{
+					ID:           fmt.Sprintf("b-%d", step),
+					Type:         "function",
+					FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"echo b >> runs.txt; wc -l < runs.txt"}`},
+				},
+			},
+		}}}
+	}
+
+	var responses []*llms.ContentResponse
+	for i := 0; i < maxSameToolRepeat+3; i++ {
+		responses = append(responses, multiTurn(i))
+	}
+	responses = append(responses, textResp("done"))
+
+	llm := &scriptedLLM{responses: responses}
+	ctx := InitEditsOptional(context.Background())
+	_, _, err, done := toolLoop(ctx, llm, buildInitialMessages("sys", "user", false), handlers, 30, RunWithToolsConfig{RepeatNudges: 1}, nil)
+	if done || !errors.Is(err, ErrLoopDetected) {
+		t.Fatalf("repeated multi-call batch must nudge then stop with ErrLoopDetected, err=%v done=%v", err, done)
+	}
+	data, readErr := os.ReadFile(filepath.Join(dir, "runs.txt"))
+	if readErr != nil {
+		t.Fatalf("read runs.txt: %v", readErr)
+	}
+	// 9 turns executed * 2 distinct calls per turn = 18 lines; turn 10 nudged &
+	// blocked, turns 11-13 intercepted without executing.
+	if got, want := strings.Count(string(data), "\n"), 2*(maxSameToolRepeat-1); got != want {
+		t.Fatalf("executed %d commands across multi-call turns, want %d", got, want)
+	}
+}
+
+// TestToolLoopIntraTurnDedupAndCap checks Gap 1b: duplicate identical calls
+// within a single turn are dropped without running, distinct calls per turn
+// are capped at maxToolCallsPerTurn, and the model is told in tool results
+// which calls were skipped.
+func TestToolLoopIntraTurnDedupAndCap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	handlers, _ := BuildHandlers(dir, nil, &executor.LocalExecutor{WorkingDir: dir})
+
+	var calls []llms.ToolCall
+	// 4 identical copies of cmd-0 (1 should run, 3 skipped as duplicates).
+	for d := 0; d < 4; d++ {
+		calls = append(calls, llms.ToolCall{
+			ID:           fmt.Sprintf("dup-%d", d),
+			Type:         "function",
+			FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"echo cmd-0 >> executed.txt"}`},
+		})
+	}
+	// 12 more distinct commands cmd-1 .. cmd-12: cmd-1..cmd-9 fill the 10-call
+	// per-turn cap alongside cmd-0, and cmd-10..cmd-12 must be skipped over cap.
+	for k := 1; k <= 12; k++ {
+		calls = append(calls, llms.ToolCall{
+			ID:           fmt.Sprintf("uniq-%d", k),
+			Type:         "function",
+			FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: fmt.Sprintf(`{"command":"echo cmd-%d >> executed.txt"}`, k)},
+		})
+	}
+
+	llm := &scriptedLLM{responses: []*llms.ContentResponse{
+		{Choices: []*llms.ContentChoice{{ToolCalls: calls}}},
+		textResp("finished"),
+	}}
+	ctx := InitEditsOptional(context.Background())
+	_, _, err, done := toolLoop(ctx, llm, buildInitialMessages("sys", "user", false), handlers, 10, RunWithToolsConfig{}, nil)
+	if err != nil || !done {
+		t.Fatalf("toolLoop err=%v done=%v, want clean completion", err, done)
+	}
+
+	data, readErr := os.ReadFile(filepath.Join(dir, "executed.txt"))
+	if readErr != nil {
+		t.Fatalf("read executed.txt: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != maxToolCallsPerTurn {
+		t.Fatalf("executed %d calls (%v), want %d", len(lines), lines, maxToolCallsPerTurn)
+	}
+	for i := 0; i < maxToolCallsPerTurn; i++ {
+		want := fmt.Sprintf("cmd-%d", i)
+		if lines[i] != want {
+			t.Fatalf("executed[%d] = %q, want %q", i, lines[i], want)
+		}
+	}
+
+	// Inspect the tool-result message delivered on Turn 2: every call ID must
+	// have a response, duplicates must say SKIPPED DUPLICATE, and excess calls
+	// must say SKIPPED — TURN LIMIT naming the skipped command.
+	assertIntraTurnSkippedResults(t, llm.msgs[1], len(calls))
+}
+
+func assertIntraTurnSkippedResults(t *testing.T, req []llms.MessageContent, totalCalls int) {
+	t.Helper()
+	results := extractToolResults(req)
+	if len(results) != totalCalls {
+		t.Fatalf("tool responses = %d, want 1-to-1 match with %d calls", len(results), totalCalls)
+	}
+	for d := 1; d < 4; d++ {
+		got := results[fmt.Sprintf("dup-%d", d)]
+		if !strings.Contains(got, "[SKIPPED DUPLICATE]") || !strings.Contains(got, "cmd-0") {
+			t.Fatalf("dup-%d result = %q, want duplicate skip naming cmd-0", d, got)
+		}
+	}
+	for k := 10; k <= 12; k++ {
+		got := results[fmt.Sprintf("uniq-%d", k)]
+		wantCmd := fmt.Sprintf("cmd-%d", k)
+		if !strings.Contains(got, "[SKIPPED — TURN LIMIT]") || !strings.Contains(got, wantCmd) {
+			t.Fatalf("uniq-%d result = %q, want turn-limit skip naming %s", k, got, wantCmd)
+		}
+	}
+}
+
+// TestToolLoopStuckCachedReadAlternationStops checks Gap 4: alternating
+// cached Read calls across two unchanged files trigger checkReadCache's rising
+// streak counter, which previously mutated stepSignature every turn so
+// LoopDetector never caught the loop.
+func TestToolLoopStuckCachedReadAlternationStops(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("alpha widget\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "beta.txt"), []byte("beta widget\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handlers, _ := BuildHandlers(dir, nil, &executor.LocalExecutor{WorkingDir: dir})
+
+	var responses []*llms.ContentResponse
+	for i := 0; i < 20; i++ {
+		target := "alpha.txt"
+		if i%2 == 1 {
+			target = "beta.txt"
+		}
+		responses = append(responses, toolCallResp(fmt.Sprintf("r-%d", i), "Read", fmt.Sprintf(`{"path":%q}`, target)))
+	}
+	llm := &scriptedLLM{responses: responses}
+	ctx := InitReadCache(InitIterationCounter(InitEditsOptional(context.Background())))
+	_, _, err, done := toolLoop(ctx, llm, buildInitialMessages("sys", "user", false), handlers, 20, RunWithToolsConfig{}, nil)
+	if done || !errors.Is(err, ErrLoopDetected) {
+		t.Fatalf("alternating cached reads must stop with ErrLoopDetected, got err=%v done=%v after %d calls", err, done, llm.calls)
+	}
+	if llm.calls >= 12 {
+		t.Fatalf("LoopDetector took %d model calls, want detection by iteration 9", llm.calls)
+	}
+}
+
+// TestToolLoopLoopNudgeUsesToolFeedback checks that loopNudgeMessage is
+// delivered via tool-result feedback without injecting a Human/user message.
+func TestToolLoopLoopNudgeUsesToolFeedback(t *testing.T) {
+	t.Parallel()
+	const command = `echo same`
+	llm, done, _, err := repeatLoop(t, 1, command, loopMaxRepeats, textResp("moved on"))
+	if err != nil || !done {
+		t.Fatalf("err=%v done=%v, want clean finish after nudge", err, done)
+	}
+	lastReq := llm.msgs[len(llm.msgs)-1]
+	for i, msg := range lastReq {
+		if i > 1 && msg.Role == llms.ChatMessageTypeHuman {
+			t.Fatalf("unexpected mid-loop Human message at index %d: %+v", i, msg)
+		}
+	}
+	if !strings.Contains(lastRequestText(llm), loopNudgeMessage) {
+		t.Fatalf("last request missing loopNudgeMessage")
 	}
 }

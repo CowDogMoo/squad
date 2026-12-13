@@ -18,8 +18,9 @@ type ContextBudgeter interface {
 	// ContextBudget returns how many prompt tokens the messages of a request
 	// made with options may hold, once room is set aside for the reply, the
 	// tool definitions, and estimate error. estimate returns how many tokens
-	// messages hold, and adds up over them: the estimate of a conversation
-	// is the sum of the estimates of its messages.
+	// messages hold once rendered by the provider (counting only reasoning the
+	// provider will actually render), with tool-output changes remaining
+	// additive per tool message.
 	ContextBudget(options ...llms.CallOption) (budget int, estimate func([]llms.MessageContent) int)
 }
 

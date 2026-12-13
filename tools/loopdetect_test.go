@@ -169,6 +169,18 @@ func TestStepSignature(t *testing.T) {
 			wantSame:  true,
 			wantEmpty: true,
 		},
+		{
+			name:   "read-cache streak count does not change signature",
+			calls1: []llms.ToolCall{makeToolCall("r1", "Read", `{"path":"widget.go"}`)},
+			results1: map[string]string{
+				"r1": "[READ LOOP DETECTED — 3 consecutive re-reads of cached files. File 'widget.go' unchanged since iteration 0 (12 lines); its content was already provided. You likely have enough to conclude — move on with what you have.]",
+			},
+			calls2: []llms.ToolCall{makeToolCall("r2", "Read", `{"path":"widget.go"}`)},
+			results2: map[string]string{
+				"r2": "[READ LOOP DETECTED — 9 consecutive re-reads of cached files. File 'widget.go' unchanged since iteration 0 (12 lines); its content was already provided. You likely have enough to conclude — move on with what you have.]",
+			},
+			wantSame: true,
+		},
 	}
 
 	for _, tt := range tests {

@@ -36,14 +36,16 @@ func TestToolLoopEditDeadlineGraceThenStop(t *testing.T) {
 	}
 }
 
-// sawMessage reports whether any request contained a text part with substr.
+// sawMessage reports whether any request contained text or tool feedback with
+// substr, and verifies mid-loop deadline notices do not add user messages.
 func sawMessage(requests [][]llms.MessageContent, substr string) bool {
 	for _, msgs := range requests {
-		for _, m := range msgs {
-			for _, p := range m.Parts {
-				if tp, ok := p.(llms.TextContent); ok && strings.Contains(tp.Text, substr) {
-					return true
-				}
+		for i, m := range msgs {
+			if i > 1 && m.Role == llms.ChatMessageTypeHuman {
+				return false
+			}
+			if strings.Contains(messageText(m), substr) {
+				return true
 			}
 		}
 	}

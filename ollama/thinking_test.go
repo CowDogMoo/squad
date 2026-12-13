@@ -546,3 +546,39 @@ func TestReplyLimitWithoutABudget(t *testing.T) {
 		t.Fatalf("replyLimit = %q", got)
 	}
 }
+
+// TestGenerateContentSendsEarlierThinkingBack checks that assistant reasoning
+// stored as llms.ThinkingContent on prior turns is serialized back to Ollama
+// as the message's "thinking" field on subsequent /api/chat requests.
+func TestGenerateContentSendsEarlierThinkingBack(t *testing.T) {
+	t.Parallel()
+	f, srv := newFakeOllama(t, fakeReply{body: stoppedTextReply})
+	llm := New(srv.URL, "qwen4:35b-a3b", 65536, WithThink(true))
+
+	history := []llms.MessageContent{
+		{Role: llms.ChatMessageTypeSystem, Parts: []llms.ContentPart{llms.TextPart("You are a helpful assistant.")}},
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextPart("Check the weather in Paris.")}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ThinkingContent{Thinking: "I should call get_weather for Paris first."},
+			llms.ToolCall{
+				ID:           "call_1",
+				Type:         "function",
+				FunctionCall: &llms.FunctionCall{Name: "get_weather", Arguments: `{"city":"Paris"}`},
+			},
+		}},
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
+			llms.ToolCallResponse{ToolCallID: "call_1", Name: "get_weather", Content: "18C and sunny"},
+		}},
+	}
+
+	if _, err := llm.GenerateContent(context.Background(), history, weatherOpts()...); err != nil {
+		t.Fatalf("GenerateContent() error = %v", err)
+	}
+	reqs, _ := f.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	if got, want := reqs[0].Messages[2].Thinking, "I should call get_weather for Paris first."; got != want {
+		t.Fatalf("assistant message thinking = %q, want %q", got, want)
+	}
+}

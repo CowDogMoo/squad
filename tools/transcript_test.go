@@ -20,13 +20,17 @@ func sampleConversation() []llms.MessageContent {
 		{Role: llms.ChatMessageTypeSystem, Parts: []llms.ContentPart{llms.TextContent{Text: "you are a helper"}}},
 		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "list the files"}}},
 		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ThinkingContent{Thinking: "I should list the directory first."},
 			llms.ToolCall{ID: "call-1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}},
 			llms.TextContent{Text: "running ls"},
 		}},
 		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
 			llms.ToolCallResponse{ToolCallID: "call-1", Name: "Bash", Content: "a.go\nb.go"},
 		}},
-		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "there are two files"}}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ThinkingContent{Thinking: "Two Go files came back; I can answer now.", Signature: "sig-abc"},
+			llms.TextContent{Text: "there are two files"},
+		}},
 	}
 }
 
@@ -254,8 +258,43 @@ func TestRunWithToolsReplaysAndPersists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTranscript: %v", err)
 	}
-	// Persisted = prior turns + the new user prompt (system is dropped).
-	if len(saved) < len(prior)+1 {
-		t.Fatalf("expected >= %d persisted messages, got %d", len(prior)+1, len(saved))
+	// Persisted = prior turns + the new user prompt + the final AI reply (system is dropped).
+	if len(saved) < len(prior)+2 {
+		t.Fatalf("expected >= %d persisted messages, got %d", len(prior)+2, len(saved))
+	}
+}
+
+func TestProviderMessagesFiltersUnsupportedThinking(t *testing.T) {
+	t.Parallel()
+	msgs := []llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "hi"}}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ThinkingContent{Thinking: "unsigned ollama thought"},
+			llms.ThinkingContent{Thinking: "signed anthropic thought", Signature: "sig-1"},
+			llms.TextContent{Text: "answer"},
+		}},
+	}
+
+	// Ollama keeps every thinking part.
+	if got := providerMessages("ollama", msgs); !reflect.DeepEqual(got, msgs) {
+		t.Fatalf("ollama must keep all thinking parts, got %#v", got)
+	}
+
+	// OpenAI / openai-compat / gemini strip all ThinkingContent parts.
+	for _, p := range []string{"openai", "openai-compat", "gemini"} {
+		got := providerMessages(p, msgs)
+		if len(got[1].Parts) != 1 {
+			t.Fatalf("%s parts = %#v, want only TextContent", p, got[1].Parts)
+		}
+	}
+
+	// Anthropic keeps signed ThinkingContent and drops unsigned ThinkingContent.
+	gotAnthropic := providerMessages("anthropic", msgs)
+	wantSigned := []llms.ContentPart{
+		llms.ThinkingContent{Thinking: "signed anthropic thought", Signature: "sig-1"},
+		llms.TextContent{Text: "answer"},
+	}
+	if !reflect.DeepEqual(gotAnthropic[1].Parts, wantSigned) {
+		t.Fatalf("anthropic parts = %#v, want %#v", gotAnthropic[1].Parts, wantSigned)
 	}
 }

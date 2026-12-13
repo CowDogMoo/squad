@@ -137,6 +137,13 @@ func (o *LLM) Call(ctx context.Context, prompt string, options ...llms.CallOptio
 	return llms.GenerateFromSinglePrompt(ctx, o, prompt, options...)
 }
 
+// ToolRoleNudges reports that Ollama's /api/chat accepts a tool-role feedback
+// message even after an assistant turn with no tool calls, keeping mid-loop
+// nudges off the user role so thinking renderers retain earlier reasoning.
+func (o *LLM) ToolRoleNudges() bool {
+	return true
+}
+
 // buildChatRequest constructs the Ollama /api/chat request body from call options.
 //
 // The tool definitions are sent even when opts.ToolChoice is "none". Ollama
@@ -273,7 +280,11 @@ func (o *LLM) chatWithoutToolCalls(ctx context.Context, reqBody chatRequest, str
 		// asking again without the tool definitions would reprocess it all.
 		logging.InfoContext(ctx, "ollama: %s answered a request for no tool calls with %d tool call(s) only; answering them and asking again", o.model, len(resp.Message.ToolCalls))
 		follow := reqBody
-		follow.Messages = append(slices.Clone(reqBody.Messages), ollamaMessage{Role: "assistant", ToolCalls: resp.Message.ToolCalls})
+		follow.Messages = append(slices.Clone(reqBody.Messages), ollamaMessage{
+			Role:      "assistant",
+			Thinking:  resp.Message.Thinking,
+			ToolCalls: resp.Message.ToolCalls,
+		})
 		for _, call := range resp.Message.ToolCalls {
 			follow.Messages = append(follow.Messages, ollamaMessage{Role: "tool", ToolName: call.Function.Name, Content: toolsOffNote})
 		}
@@ -502,53 +513,79 @@ type chatResponse struct {
 func convertMessages(messages []llms.MessageContent) ([]ollamaMessage, error) {
 	out := make([]ollamaMessage, 0, len(messages))
 	for _, mc := range messages {
-		msg := ollamaMessage{Role: lcRoleToOllama(mc.Role)}
-		emittedToolResult := false
-
-		for _, p := range mc.Parts {
-			switch pt := p.(type) {
-			case llms.TextContent:
-				msg.Content += pt.Text
-			case llms.ToolCall:
-				if pt.FunctionCall != nil {
-					var args map[string]any
-					if err := json.Unmarshal([]byte(pt.FunctionCall.Arguments), &args); err != nil {
-						return nil, fmt.Errorf("failed to unmarshal tool call %q arguments: %w", pt.FunctionCall.Name, err)
-					}
-					msg.ToolCalls = append(msg.ToolCalls, ollamaToolCall{
-						Function: ollamaFunctionCall{
-							Name:      pt.FunctionCall.Name,
-							Arguments: args,
-						},
-					})
-				}
-			case llms.ToolCallResponse:
-				if msg.hasPayload() {
-					if msg.Role == "" {
-						msg.Role = "assistant"
-					}
-					out = append(out, msg)
-					msg = ollamaMessage{}
-				}
-				out = append(out, ollamaMessage{Role: "tool", Content: pt.Content, ToolName: pt.Name})
-				emittedToolResult = true
-			}
-		}
-		// Once tool results were emitted, an empty remainder is not a
-		// message: sending it would add a blank tool reply to every turn.
-		if emittedToolResult && !msg.hasPayload() {
-			continue
-		}
-		if msg.Role != "" || msg.hasPayload() {
-			out = append(out, msg)
+		var err error
+		out, err = appendConvertedMessage(out, mc)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
 }
 
-// hasPayload reports whether m carries text or tool calls.
+func appendConvertedMessage(out []ollamaMessage, mc llms.MessageContent) ([]ollamaMessage, error) {
+	msg := ollamaMessage{Role: lcRoleToOllama(mc.Role)}
+	emittedToolResult := false
+
+	for _, p := range mc.Parts {
+		if cached, ok := p.(llms.CachedContent); ok {
+			p = cached.ContentPart
+		}
+		if resp, ok := p.(llms.ToolCallResponse); ok {
+			if msg.hasPayload() {
+				if msg.Role == "" {
+					msg.Role = "assistant"
+				}
+				out = append(out, msg)
+				msg = ollamaMessage{}
+			}
+			out = append(out, ollamaMessage{Role: "tool", Content: resp.Content, ToolName: resp.Name})
+			emittedToolResult = true
+			continue
+		}
+		if err := applyPartToOllamaMessage(&msg, p); err != nil {
+			return nil, err
+		}
+	}
+	// Once tool results were emitted, an empty remainder is not a
+	// message: sending it would add a blank tool reply to every turn.
+	if emittedToolResult && !msg.hasPayload() {
+		return out, nil
+	}
+	if msg.Role != "" || msg.hasPayload() {
+		out = append(out, msg)
+	}
+	return out, nil
+}
+
+func applyPartToOllamaMessage(msg *ollamaMessage, p llms.ContentPart) error {
+	switch pt := p.(type) {
+	case llms.ThinkingContent:
+		if msg.Thinking != "" && pt.Thinking != "" {
+			msg.Thinking += "\n"
+		}
+		msg.Thinking += pt.Thinking
+	case llms.TextContent:
+		msg.Content += pt.Text
+	case llms.ToolCall:
+		if pt.FunctionCall != nil {
+			var args map[string]any
+			if err := json.Unmarshal([]byte(pt.FunctionCall.Arguments), &args); err != nil {
+				return fmt.Errorf("failed to unmarshal tool call %q arguments: %w", pt.FunctionCall.Name, err)
+			}
+			msg.ToolCalls = append(msg.ToolCalls, ollamaToolCall{
+				Function: ollamaFunctionCall{
+					Name:      pt.FunctionCall.Name,
+					Arguments: args,
+				},
+			})
+		}
+	}
+	return nil
+}
+
+// hasPayload reports whether m carries text, reasoning, or tool calls.
 func (m ollamaMessage) hasPayload() bool {
-	return m.Content != "" || len(m.ToolCalls) > 0
+	return m.Content != "" || m.Thinking != "" || len(m.ToolCalls) > 0
 }
 
 func convertTools(tools []llms.Tool) []ollamaTool {

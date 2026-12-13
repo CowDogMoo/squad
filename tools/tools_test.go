@@ -160,7 +160,7 @@ func TestInitEditsAndTracking(t *testing.T) {
 	}{
 		{
 			"init returns not applied",
-			func(ctx context.Context) context.Context { return InitEdits(ctx) },
+			InitEdits,
 			false,
 		},
 		{
@@ -1003,6 +1003,25 @@ func TestRepeatTrackerUpdate(t *testing.T) {
 			},
 			1,
 			"B",
+		},
+		{
+			"multi-call batch increments across identical turns",
+			[][]llms.ToolCall{
+				{
+					{FunctionCall: &llms.FunctionCall{Name: "Read", Arguments: `{"path":"a.go"}`}},
+					{FunctionCall: &llms.FunctionCall{Name: "Grep", Arguments: `{"pattern":"Widget"}`}},
+				},
+				{
+					{FunctionCall: &llms.FunctionCall{Name: "Read", Arguments: `{"path":"a.go"}`}},
+					{FunctionCall: &llms.FunctionCall{Name: "Grep", Arguments: `{"pattern":"Widget"}`}},
+				},
+				{
+					{FunctionCall: &llms.FunctionCall{Name: "Read", Arguments: `{"path":"a.go"}`}},
+					{FunctionCall: &llms.FunctionCall{Name: "Grep", Arguments: `{"pattern":"Widget"}`}},
+				},
+			},
+			3,
+			"Read, Grep",
 		},
 	}
 	for _, tt := range tests {
@@ -2774,19 +2793,20 @@ func TestToolLoopBudgetWarnings(t *testing.T) {
 		t.Fatalf("unexpected error: %v", loopErr)
 	}
 
-	// Inspect captured messages for budget warnings.
+	// Inspect captured messages for budget warnings (delivered via tool feedback
+	// without injecting synthetic user-role messages mid-loop).
 	var warnings50, warnings75 int
 	for _, msgs := range llm.captured {
-		for _, msg := range msgs {
-			for _, part := range msg.Parts {
-				if tp, ok := part.(llms.TextContent); ok {
-					if strings.Contains(tp.Text, "[BUDGET WARNING]") && strings.Contains(tp.Text, "50%") {
-						warnings50++
-					}
-					if strings.Contains(tp.Text, "[BUDGET WARNING]") && strings.Contains(tp.Text, "75%") {
-						warnings75++
-					}
-				}
+		for i, msg := range msgs {
+			if i > 1 && msg.Role == llms.ChatMessageTypeHuman {
+				t.Fatalf("unexpected mid-loop Human message at index %d: %+v", i, msg)
+			}
+			text := messageText(msg)
+			if strings.Contains(text, "[BUDGET WARNING]") && strings.Contains(text, "50%") {
+				warnings50++
+			}
+			if strings.Contains(text, "[BUDGET WARNING]") && strings.Contains(text, "75%") {
+				warnings75++
 			}
 		}
 	}
@@ -2839,12 +2859,8 @@ func TestToolLoopNoBudgetWarningsWithoutMaxCost(t *testing.T) {
 
 	for _, msgs := range llm.captured {
 		for _, msg := range msgs {
-			for _, part := range msg.Parts {
-				if tp, ok := part.(llms.TextContent); ok {
-					if strings.Contains(tp.Text, "[BUDGET WARNING]") {
-						t.Fatalf("no budget warning expected when MaxCost=0, but found: %s", tp.Text)
-					}
-				}
+			if text := messageText(msg); strings.Contains(text, "[BUDGET WARNING]") {
+				t.Fatalf("no budget warning expected when MaxCost=0, but found: %s", text)
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"strings"
 
 	"github.com/cowdogmoo/squad/logging"
 	"github.com/tmc/langchaingo/llms"
@@ -105,7 +106,7 @@ func (o *LLM) ContextBudget(options ...llms.CallOption) (int, func([]llms.Messag
 		if err != nil {
 			return 0
 		}
-		return estimateTokens(chatMsgs, bytesPerToken)
+		return estimateTokensForModel(o.model, o.think, chatMsgs, bytesPerToken)
 	}
 	if o.numCtx <= 0 {
 		return math.MaxInt, estimate
@@ -155,18 +156,22 @@ func (o *LLM) calibrate(ctx context.Context, req chatRequest, promptTokens int) 
 	}
 }
 
-// estimateTokens estimates the prompt tokens msgs will occupy.
-func estimateTokens(msgs []ollamaMessage, bytesPerToken float64) int {
+// estimateTokensForModel estimates the prompt tokens msgs will occupy once
+// Ollama renders them for model with think enabled or disabled.
+func estimateTokensForModel(model string, think bool, msgs []ollamaMessage, bytesPerToken float64) int {
+	lastUser := lastUserIndex(msgs)
+	preserveAll := alwaysPreservesThinking(model)
 	total := 0
-	for _, m := range msgs {
-		total += messageTokens(m, bytesPerToken)
+	for i, m := range msgs {
+		includeThinking := m.Role == "assistant" && (preserveAll || (think && i > lastUser))
+		total += messageTokens(m, includeThinking, bytesPerToken)
 	}
 	return total
 }
 
 // messageTokens estimates the prompt tokens one message will occupy.
-func messageTokens(m ollamaMessage, bytesPerToken float64) int {
-	return tokensFor(messageBytes(m), bytesPerToken) + messageOverheadTokens
+func messageTokens(m ollamaMessage, includeThinking bool, bytesPerToken float64) int {
+	return tokensFor(messageBytes(m, includeThinking), bytesPerToken) + messageOverheadTokens
 }
 
 // tokensFor estimates the tokens n bytes of prompt occupy, rounded up.
@@ -174,23 +179,64 @@ func tokensFor(n int, bytesPerToken float64) int {
 	return int(math.Ceil(float64(n) / bytesPerToken))
 }
 
-// promptBytes counts the bytes of req that the token estimate is based on:
-// every message plus the tool definitions.
+// promptBytes counts the bytes of req that actually reach Ollama's rendered
+// prompt: the tool definitions plus each message's rendered fields.
 func promptBytes(req chatRequest) int {
+	lastUser := lastUserIndex(req.Messages)
+	preserveAll := alwaysPreservesThinking(req.Model)
 	n := jsonBytes(req.Tools)
-	for _, m := range req.Messages {
-		n += messageBytes(m)
+	for i, m := range req.Messages {
+		includeThinking := m.Role == "assistant" && (preserveAll || (req.Think && i > lastUser))
+		n += messageBytes(m, includeThinking)
 	}
 	return n
 }
 
-// messageBytes counts the bytes of m that reach the prompt.
-func messageBytes(m ollamaMessage) int {
-	n := len(m.Content) + len(m.Thinking)
+// messageBytes counts the bytes of m that reach the prompt. Reasoning is
+// included only when Ollama's renderer for the request will emit it, trimmed
+// the way Ollama's renderers trim outer whitespace from thinking blocks.
+func messageBytes(m ollamaMessage, includeThinking bool) int {
+	n := len(m.Content)
+	if includeThinking {
+		n += len(strings.TrimSpace(m.Thinking))
+	}
 	if len(m.ToolCalls) > 0 {
 		n += jsonBytes(m.ToolCalls)
 	}
 	return n
+}
+
+// lastUserIndex returns the index of the latest user-role message in msgs, or
+// -1 when there is none. Most Ollama thinking renderers (qwen3, qwen3.5,
+// qwen3-vl, deepseek3, gemma4, lfm3, nemotron) drop assistant Thinking on
+// turns before the latest user message, whereas preserve_thinking renderers
+// (see alwaysPreservesThinking) render it on every assistant turn.
+func lastUserIndex(msgs []ollamaMessage) int {
+	last := -1
+	for i, m := range msgs {
+		if m.Role == "user" {
+			last = i
+		}
+	}
+	return last
+}
+
+// alwaysPreservesThinking reports whether Ollama's renderer for model renders
+// assistant Thinking on every turn in history, even before a later user turn
+// (such as a --resume wrap-up prompt) or when think is off. In Ollama 0.40.22,
+// qwen4 (preserve_thinking=true), qwen3.8 (alwaysRenderAssistantThinkBlock),
+// glm-4.7, and mimo keep all prior assistant Thinking blocks in the prompt.
+func alwaysPreservesThinking(model string) bool {
+	base := strings.ToLower(strings.TrimSpace(model))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	for _, prefix := range []string{"qwen4", "qwen3.8", "glm-4.7", "mimo"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // jsonBytes returns the size of v once serialized.
