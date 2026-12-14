@@ -49,9 +49,9 @@ func TestOllamaLoopFeedbackRequestRoles(t *testing.T) {
 						calls++
 						w.Header().Set("Content-Type", "application/json")
 						if final || calls > loopMaxRepeats {
-							fmt.Fprint(w, `{"message":{"role":"assistant","content":"finished"},"done":true}`)
+							_, _ = fmt.Fprint(w, `{"message":{"role":"assistant","content":"finished"},"done":true}`)
 						} else {
-							fmt.Fprint(w, `{"message":{"role":"assistant","tool_calls":[{"function":{"name":"lookup","arguments":{}}}]},"done":true}`)
+							_, _ = fmt.Fprint(w, `{"message":{"role":"assistant","tool_calls":[{"function":{"name":"lookup","arguments":{}}}]},"done":true}`)
 						}
 					}))
 					defer server.Close()
