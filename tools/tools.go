@@ -782,7 +782,8 @@ const loopNudgeMessage = "[STOP REPEATING] You have made this same call several 
 // feedback message even when the preceding assistant turn made no tool call,
 // as Ollama's /api/chat does. Sending mid-loop nudges that way keeps every
 // synthetic nudge off the user role so chat renderers that drop reasoning
-// before the latest user message keep earlier reasoning intact.
+// before the latest user message keep earlier reasoning intact. An explicit
+// false also opts out of merging feedback into a trailing tool result.
 type ToolRoleNudger interface {
 	ToolRoleNudges() bool
 }
@@ -797,10 +798,13 @@ func acceptsToolRoleNudge(llm llms.Model) bool {
 // appendFeedback delivers a synthetic mid-loop nudge without adding a
 // user-role message whenever possible: when the conversation ends in a tool
 // result, feedback is appended to a copy of the trailing ToolCallResponse;
+// models that explicitly opt out receive a separate Human instruction;
 // otherwise providers that accept unpaired tool-role feedback receive a
 // tool-role message, and strict call-ID providers fall back to Human.
 func appendFeedback(llm llms.Model, messages []llms.MessageContent, feedback string) []llms.MessageContent {
-	if n := len(messages); n > 0 && messages[n-1].Role == llms.ChatMessageTypeTool {
+	nudger, explicit := llm.(ToolRoleNudger)
+	mergeIntoResult := !explicit || nudger.ToolRoleNudges()
+	if n := len(messages); mergeIntoResult && n > 0 && messages[n-1].Role == llms.ChatMessageTypeTool {
 		last := messages[n-1]
 		for j := len(last.Parts) - 1; j >= 0; j-- {
 			resp, ok := last.Parts[j].(llms.ToolCallResponse)

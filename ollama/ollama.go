@@ -137,11 +137,11 @@ func (o *LLM) Call(ctx context.Context, prompt string, options ...llms.CallOptio
 	return llms.GenerateFromSinglePrompt(ctx, o, prompt, options...)
 }
 
-// ToolRoleNudges reports that Ollama's /api/chat accepts a tool-role feedback
-// message even after an assistant turn with no tool calls, keeping mid-loop
-// nudges off the user role so thinking renderers retain earlier reasoning.
+// ToolRoleNudges keeps feedback off the user role while thinking is on so
+// chat renderers retain earlier reasoning. With thinking off, feedback is
+// sent as a separate user instruction.
 func (o *LLM) ToolRoleNudges() bool {
-	return true
+	return o.think
 }
 
 // buildChatRequest constructs the Ollama /api/chat request body from call options.
