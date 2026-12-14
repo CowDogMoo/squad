@@ -582,3 +582,26 @@ func TestGenerateContentSendsEarlierThinkingBack(t *testing.T) {
 		t.Fatalf("assistant message thinking = %q, want %q", got, want)
 	}
 }
+
+// TestToolRoleNudgesFollowsThinking pins the capability the tool loop uses
+// to choose whether feedback is tool output or a separate user instruction.
+func TestToolRoleNudgesFollowsThinking(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		opts []Option
+		want bool
+	}{
+		{"default", nil, false},
+		{"off", []Option{WithThink(false)}, false},
+		{"on", []Option{WithThink(true)}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			model := New("http://unused.invalid", "qwen3.8:27b", 65536, tt.opts...)
+			if got := model.ToolRoleNudges(); got != tt.want {
+				t.Fatalf("ToolRoleNudges() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

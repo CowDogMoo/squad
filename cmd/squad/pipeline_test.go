@@ -1098,7 +1098,7 @@ func TestBuildComposedRunOptsEditsOptional(t *testing.T) {
 // stageProbe is a fake Ollama server playing a stage agent that only probes:
 // it reads a different missing file on each of its first probes requests,
 // then answers. It records user-message counts and whether each request
-// carried a phase nudge in its tool feedback.
+// carried a phase nudge.
 type stageProbe struct {
 	probes int
 
@@ -1161,9 +1161,12 @@ func TestComposedStageEditsOptional(t *testing.T) {
 		name       string
 		flag       string
 		wantNudged bool
+		think      string
+		wantUsers  int
 	}{
-		{"default keeps the guards", "", true},
-		{"--require-actionable=false turns them off", "false", false},
+		{"default keeps the guards", "", true, "false", 3},
+		{"thinking on keeps tool feedback", "", true, "true", 1},
+		{"--require-actionable=false turns them off", "false", false, "false", 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1189,7 +1192,7 @@ func TestComposedStageEditsOptional(t *testing.T) {
 
 			cfg := &config.Config{}
 			cmd := newTestRunCmdWithContext(cfg)
-			flags := map[string]string{"provider": "ollama", "model": "qwen3", "base-url": srv.URL}
+			flags := map[string]string{"provider": "ollama", "model": "qwen3", "base-url": srv.URL, "ollama-think": tt.think}
 			if tt.flag != "" {
 				flags["require-actionable"] = tt.flag
 			}
@@ -1212,8 +1215,8 @@ func TestComposedStageEditsOptional(t *testing.T) {
 			probe.mu.Lock()
 			defer probe.mu.Unlock()
 			lastUsers := probe.userMessages[len(probe.userMessages)-1]
-			if lastUsers != 1 {
-				t.Fatalf("the stage's last request carries %d user messages, want 1", lastUsers)
+			if lastUsers != tt.wantUsers {
+				t.Fatalf("the stage's last request carries %d user messages, want %d", lastUsers, tt.wantUsers)
 			}
 			if nudged := probe.sawNudge[len(probe.sawNudge)-1]; nudged != tt.wantNudged {
 				t.Fatalf("the stage's last request nudged = %v, want %v", nudged, tt.wantNudged)

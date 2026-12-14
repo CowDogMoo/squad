@@ -111,10 +111,12 @@ func TestInvokeModelEditsOptional(t *testing.T) {
 		opts       RunOptions
 		bundle     agent.Bundle
 		wantNudged bool
+		wantUsers  int
 	}{
-		{"no explicit choice keeps the guards", RunOptions{}, agent.Bundle{}, true},
-		{"--require-actionable=false", RunOptions{EditsOptional: true}, agent.Bundle{}, false},
-		{"remote-only agent", RunOptions{}, agent.Bundle{RemoteOnly: true}, false},
+		{"no explicit choice keeps the guards", RunOptions{}, agent.Bundle{}, true, 3},
+		{"thinking on keeps tool feedback", RunOptions{OllamaThink: true}, agent.Bundle{}, true, 1},
+		{"--require-actionable=false", RunOptions{EditsOptional: true}, agent.Bundle{}, false, 1},
+		{"remote-only agent", RunOptions{}, agent.Bundle{RemoteOnly: true}, false, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,8 +164,8 @@ func TestInvokeModelEditsOptional(t *testing.T) {
 					nudged = true
 				}
 			}
-			if prompts != 1 {
-				t.Fatalf("the last request carries %d user messages, want 1 (mid-loop nudges must use tool feedback)", prompts)
+			if prompts != tt.wantUsers {
+				t.Fatalf("the last request carries %d user messages, want %d", prompts, tt.wantUsers)
 			}
 			if nudged != tt.wantNudged {
 				t.Fatalf("the last request nudged = %v, want %v", nudged, tt.wantNudged)
