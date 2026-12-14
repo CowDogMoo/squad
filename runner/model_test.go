@@ -153,13 +153,20 @@ func TestInvokeModelEditsOptional(t *testing.T) {
 			requests := model.received()
 			last := requests[len(requests)-1]
 			prompts := 0
+			nudged := false
 			for _, m := range last.Messages {
 				if m.Role == "user" {
 					prompts++
 				}
+				if strings.Contains(m.Content, "[PROGRESS CHECK]") {
+					nudged = true
+				}
 			}
-			if nudged := prompts > 1; nudged != tt.wantNudged {
-				t.Fatalf("the last request carries %d user messages; nudged = %v, want %v", prompts, nudged, tt.wantNudged)
+			if prompts != 1 {
+				t.Fatalf("the last request carries %d user messages, want 1 (mid-loop nudges must use tool feedback)", prompts)
+			}
+			if nudged != tt.wantNudged {
+				t.Fatalf("the last request nudged = %v, want %v", nudged, tt.wantNudged)
 			}
 		})
 	}

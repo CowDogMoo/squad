@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +39,19 @@ const maxToolOutput = 64 * 1024
 const grepBinarySniffBytes = 8000
 const maxSameToolRepeat = 10
 const maxMutatingToolRepeat = 50
+
+// maxToolCallsPerTurn caps the number of distinct tool calls executed in a
+// single model response. It is set to maxSameToolRepeat (10), matching
+// loopWindowSize and keepRecentMessages: without a matching per-turn ceiling a
+// model can emit dozens or hundreds of calls in one turn (86–276 observed in
+// non-thinking local runs), bypassing cross-turn repeat limits and blowing
+// past contextTokenThreshold (10 * maxToolResultBytes is already 320 KiB).
+const maxToolCallsPerTurn = maxSameToolRepeat
+
+const (
+	readLoopDetectedPrefix       = "[READ LOOP DETECTED — "
+	readLoopDetectedStreakSuffix = " consecutive re-reads of cached files. "
+)
 
 const maxReadBytes = 48 * 1024
 const maxSearchResults = 200
@@ -163,22 +177,24 @@ type Handler struct {
 	Call func(ctx context.Context, rawArgs []byte) (string, error)
 }
 
-// RepeatTracker detects when the model calls the same tool with identical
-// arguments multiple times in a row so the loop can be interrupted.
+// RepeatTracker detects when the model calls the same tool or batch of tools
+// with identical arguments multiple times in a row so the loop can be
+// interrupted.
 type RepeatTracker struct {
 	lastSignature string
 	LastName      string
 	Count         int
+	limit         int
 }
 
 // Update records the current batch of tool calls and increments the repeat
-// counter when the call signature is identical to the previous batch.
+// counter when the effective call batch signature matches the previous batch,
+// for both single-call and multi-call turns.
 func (t *RepeatTracker) Update(calls []llms.ToolCall) {
-	signature := ""
-	name := ""
-	if len(calls) == 1 && calls[0].FunctionCall != nil {
-		name = calls[0].FunctionCall.Name
-		signature = name + ":" + calls[0].FunctionCall.Arguments
+	signature := callsKey(calls)
+	name, limit := "", 0
+	if signature != "" {
+		name, limit = batchNameAndLimit(effectiveCalls(calls))
 	}
 	if signature != "" && signature == t.lastSignature {
 		t.Count++
@@ -186,19 +202,52 @@ func (t *RepeatTracker) Update(calls []llms.ToolCall) {
 		t.Count = 1
 		t.lastSignature = signature
 		t.LastName = name
+		t.limit = limit
 	}
 }
 
-// Exceeded reports whether the repeat limit for the last tool has been reached.
+// Exceeded reports whether the repeat limit for the last tool or batch has
+// been reached.
 func (t *RepeatTracker) Exceeded() bool {
-	limit := maxSameToolRepeat
-	if highRepeatTools[t.LastName] {
-		limit = maxReadToolRepeat
-	}
-	if mutatingTools[t.LastName] {
-		limit = maxMutatingToolRepeat
+	limit := t.limit
+	if limit <= 0 {
+		limit = toolRepeatLimit(t.LastName)
 	}
 	return t.Count >= limit
+}
+
+// toolRepeatLimit returns the consecutive-repeat threshold for one tool name.
+func toolRepeatLimit(name string) int {
+	if highRepeatTools[name] {
+		return maxReadToolRepeat
+	}
+	if mutatingTools[name] {
+		return maxMutatingToolRepeat
+	}
+	return maxSameToolRepeat
+}
+
+// batchNameAndLimit summarizes a non-empty effective tool-call batch by its
+// distinct tool names in call order and the strictest repeat threshold among
+// them.
+func batchNameAndLimit(calls []llms.ToolCall) (string, int) {
+	seen := make(map[string]bool, len(calls))
+	names := make([]string, 0, len(calls))
+	limit := 0
+	for _, tc := range calls {
+		if tc.FunctionCall == nil {
+			continue
+		}
+		name := tc.FunctionCall.Name
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+		if l := toolRepeatLimit(name); limit == 0 || l < limit {
+			limit = l
+		}
+	}
+	return strings.Join(names, ", "), limit
 }
 
 // EditEnforcer tracks whether an agent has called Edit within a deadline.
@@ -294,23 +343,7 @@ func (e *EditEnforcer) ConfirmEdit(toolCalls []llms.ToolCall, results map[string
 	if e == nil || e.editSeen {
 		return
 	}
-	for _, tc := range toolCalls {
-		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
-			continue
-		}
-		result, ok := results[tc.ID]
-		if !ok {
-			continue
-		}
-		// A result starting with "error:" or containing "text not found"
-		// indicates a failed edit — don't count it.
-		if strings.HasPrefix(result, "error:") ||
-			strings.Contains(result, "text not found") {
-			continue
-		}
-		e.editSeen = true
-		return
-	}
+	e.editSeen = hasSuccessfulEdit(toolCalls, results)
 }
 
 // RunWithToolsConfig holds the configuration options for RunWithTools.
@@ -457,30 +490,28 @@ type graceState struct {
 	editFailedInGrace bool // true when an Edit was attempted but failed during grace
 }
 
-// handleEditDeadline processes an edit-deadline hit. It returns (stop, messages)
-// where stop=true means the loop should return ErrEditDeadlineReached.
-func (gs *graceState) handleEditDeadline(ctx context.Context, messages []llms.MessageContent) (bool, []llms.MessageContent) {
+// handleEditDeadline processes an edit-deadline hit. It returns (stop, notice)
+// where stop=true means the loop should return ErrEditDeadlineReached, and
+// notice is non-empty when entering the grace period so runTools can attach it
+// to the turn's tool result without emitting a user-role message.
+func (gs *graceState) handleEditDeadline(ctx context.Context) (bool, string) {
 	if !gs.reached {
 		gs.reached = true
 		gs.remaining = editDeadlineGracePeriod
 		logging.InfoContext(ctx, "edit deadline reached — entering %d-iteration grace period with reads blocked", editDeadlineGracePeriod)
-		messages = append(messages, llms.MessageContent{
-			Role: llms.ChatMessageTypeHuman,
-			Parts: []llms.ContentPart{llms.TextPart(
-				"[EDIT DEADLINE REACHED] You have exhausted your read budget with no edits. " +
-					"Read, Glob, and Grep are now DISABLED. " +
-					"Your next tool call MUST be Edit or Write. " +
-					fmt.Sprintf("You have %d iterations remaining — use them to make edits NOW.", editDeadlineGracePeriod))},
-		})
-		return false, messages
+		notice := "[EDIT DEADLINE REACHED] You have exhausted your read budget with no edits. " +
+			"Read, Glob, and Grep are now DISABLED. " +
+			"Your next tool call MUST be Edit or Write. " +
+			fmt.Sprintf("You have %d iterations remaining — use them to make edits NOW.", editDeadlineGracePeriod)
+		return false, notice
 	}
 	gs.remaining--
 	if gs.remaining <= 0 {
 		logging.InfoContext(ctx, "edit deadline grace period exhausted with no edits, stopping")
-		return true, messages
+		return true, ""
 	}
 	logging.InfoContext(ctx, "edit deadline grace: %d iterations remaining", gs.remaining)
-	return false, messages
+	return false, ""
 }
 
 // tryReenableReads re-enables reads if an edit was confirmed during the grace period.
@@ -590,24 +621,28 @@ var budgetWarningThresholds = []float64{0.25, 0.50, 0.75}
 // injecting a progress-check message.
 const defaultPhaseNudgeIters = 3
 
-// resetCacheStreakOnEdit resets the ReadCache streak counter when a tool
-// iteration includes a successful edit.
-func resetCacheStreakOnEdit(ctx context.Context, toolCalls []llms.ToolCall, results map[string]string) {
-	rc := GetReadCache(ctx)
-	if rc == nil {
-		return
-	}
+// hasSuccessfulEdit reports whether toolCalls include an edit tool that ran
+// and whose result indicates success. A call planToolCalls skipped did not run.
+func hasSuccessfulEdit(toolCalls []llms.ToolCall, results map[string]string) bool {
 	for _, tc := range toolCalls {
 		if tc.FunctionCall == nil || !isEditTool(tc.FunctionCall.Name) {
 			continue
 		}
-		result := results[tc.ID]
-		if !strings.HasPrefix(result, "error:") && !strings.Contains(result, "text not found") {
-			rc.ResetStreak()
-			return
+		result, ok := results[tc.ID]
+		if !ok || strings.HasPrefix(result, "error:") || strings.Contains(result, "text not found") ||
+			strings.HasPrefix(result, skippedDuplicatePrefix) || strings.HasPrefix(result, skippedTurnLimitPrefix) {
+			continue
 		}
+		return true
 	}
+	return false
 }
+
+// Result prefixes for calls planToolCalls answers without running.
+const (
+	skippedDuplicatePrefix = "[SKIPPED DUPLICATE]"
+	skippedTurnLimitPrefix = "[SKIPPED — TURN LIMIT]"
+)
 
 // extractToolNames collects tool names from tool calls.
 func extractToolNames(calls []llms.ToolCall) []string {
@@ -620,21 +655,20 @@ func extractToolNames(calls []llms.ToolCall) []string {
 	return names
 }
 
-// injectPhaseNudge checks the phase enforcer and appends a nudge message if needed.
-func injectPhaseNudge(ctx context.Context, pe *PhaseEnforcer, toolNames []string, messages []llms.MessageContent, iteration int) []llms.MessageContent {
+// injectPhaseNudge checks the phase enforcer and attaches a nudge to the
+// turn's tool feedback if needed.
+func injectPhaseNudge(ctx context.Context, llm llms.Model, pe *PhaseEnforcer, toolNames []string, messages []llms.MessageContent, iteration int) []llms.MessageContent {
 	nudge := pe.ObserveTools(toolNames)
 	if nudge == "" {
 		return messages
 	}
 	logging.InfoContext(ctx, "injecting phase nudge at iteration %d", iteration)
-	return append(messages, llms.MessageContent{
-		Role:  llms.ChatMessageTypeHuman,
-		Parts: []llms.ContentPart{llms.TextPart(nudge)},
-	})
+	return appendFeedback(llm, messages, nudge)
 }
 
-// injectBudgetWarnings checks budget thresholds and appends warning messages.
-func injectBudgetWarnings(ctx context.Context, m *metrics.Metrics, warned []bool, messages []llms.MessageContent) []llms.MessageContent {
+// injectBudgetWarnings checks budget thresholds and attaches warning feedback
+// to the turn's tool results.
+func injectBudgetWarnings(ctx context.Context, llm llms.Model, m *metrics.Metrics, warned []bool, messages []llms.MessageContent) []llms.MessageContent {
 	if m == nil || m.MaxCost <= 0 {
 		return messages
 	}
@@ -648,10 +682,7 @@ func injectBudgetWarnings(ctx context.Context, m *metrics.Metrics, warned []bool
 		remaining := m.RemainingBudget()
 		msg := budgetWarningMessage(pctInt, remaining, !EditsExpected(ctx))
 		logging.InfoContext(ctx, "injecting budget warning at %d%% (remaining=$%.4f)", pctInt, remaining)
-		messages = append(messages, llms.MessageContent{
-			Role:  llms.ChatMessageTypeHuman,
-			Parts: []llms.ContentPart{llms.TextPart(msg)},
-		})
+		messages = appendFeedback(llm, messages, msg)
 	}
 	return messages
 }
@@ -696,6 +727,7 @@ func initToolLoopEnforcers(ctx context.Context, editDeadline int) (context.Conte
 // postExecutionResult holds the outcome of post-execution tracking.
 type postExecutionResult struct {
 	newFilesRead bool
+	edited       bool
 	stuck        bool
 }
 
@@ -705,7 +737,10 @@ func trackPostExecution(ctx context.Context, messages []llms.MessageContent, mer
 	toolResults := extractToolResults(messages)
 	editEnforcer.ConfirmEdit(mergedToolCalls, toolResults)
 	phaseEnforcer.ConfirmEdit(mergedToolCalls, toolResults)
-	resetCacheStreakOnEdit(ctx, mergedToolCalls, toolResults)
+	edited := hasSuccessfulEdit(mergedToolCalls, toolResults)
+	if rc := GetReadCache(ctx); edited && rc != nil {
+		rc.ResetStreak()
+	}
 
 	grace.checkEditFailure(ctx, mergedToolCalls, toolResults)
 	grace.tryReenableReads(ctx, editEnforcer)
@@ -720,7 +755,7 @@ func trackPostExecution(ctx context.Context, messages []llms.MessageContent, mer
 	}
 
 	loopDetector.Record(mergedToolCalls, toolResults)
-	return postExecutionResult{newFilesRead: newFilesRead, stuck: loopDetector.Stuck()}
+	return postExecutionResult{newFilesRead: newFilesRead, edited: edited, stuck: loopDetector.Stuck()}
 }
 
 // textNudgeMessage answers a reply that has text but no tool call when
@@ -742,6 +777,59 @@ const repeatNudgeMessage = "[STOP REPEATING] Not run: you have made this same ca
 const loopNudgeMessage = "[STOP REPEATING] You have made this same call several times and it gave " +
 	"the same result each time. It will not be run again: use what it already showed, " +
 	"record your conclusion now, then move on to the next item, or give your final answer."
+
+// ToolRoleNudger is implemented by a model whose chat API accepts a tool-role
+// feedback message even when the preceding assistant turn made no tool call,
+// as Ollama's /api/chat does. Sending mid-loop nudges that way keeps every
+// synthetic nudge off the user role so chat renderers that drop reasoning
+// before the latest user message keep earlier reasoning intact.
+type ToolRoleNudger interface {
+	ToolRoleNudges() bool
+}
+
+// acceptsToolRoleNudge reports whether unpaired mid-loop feedback can be sent
+// as a tool-role message without violating the provider's wire contract.
+func acceptsToolRoleNudge(llm llms.Model) bool {
+	nudger, ok := llm.(ToolRoleNudger)
+	return ok && nudger.ToolRoleNudges()
+}
+
+// appendFeedback delivers a synthetic mid-loop nudge without adding a
+// user-role message whenever possible: when the conversation ends in a tool
+// result, feedback is appended to a copy of the trailing ToolCallResponse;
+// otherwise providers that accept unpaired tool-role feedback receive a
+// tool-role message, and strict call-ID providers fall back to Human.
+func appendFeedback(llm llms.Model, messages []llms.MessageContent, feedback string) []llms.MessageContent {
+	if n := len(messages); n > 0 && messages[n-1].Role == llms.ChatMessageTypeTool {
+		last := messages[n-1]
+		for j := len(last.Parts) - 1; j >= 0; j-- {
+			resp, ok := last.Parts[j].(llms.ToolCallResponse)
+			if !ok {
+				continue
+			}
+			if resp.Content == "" {
+				resp.Content = feedback
+			} else {
+				resp.Content += "\n\n" + feedback
+			}
+			out := slices.Clone(messages)
+			parts := slices.Clone(last.Parts)
+			parts[j] = resp
+			out[n-1].Parts = parts
+			return out
+		}
+	}
+	if len(messages) > 0 && acceptsToolRoleNudge(llm) {
+		return append(messages, llms.MessageContent{
+			Role:  llms.ChatMessageTypeTool,
+			Parts: []llms.ContentPart{llms.ToolCallResponse{Content: feedback}},
+		})
+	}
+	return append(messages, llms.MessageContent{
+		Role:  llms.ChatMessageTypeHuman,
+		Parts: []llms.ContentPart{llms.TextPart(feedback)},
+	})
+}
 
 // appendToolResults answers each call with content, without running it, in
 // the message layout executeToolCalls uses.
@@ -808,8 +896,8 @@ type loopState struct {
 	repeat        RepeatTracker
 	loopDetector  LoopDetector
 	nudge         textNudger
-	repeatNudges  int // repeat nudges sent, shared by both repeat limits
-	blocked       blockedCall
+	repeatNudges  int            // repeat nudges sent, shared by both repeat limits
+	blocked       map[string]int // callsKeys blocked until a successful edit -> hits
 	editEnforcer  *EditEnforcer
 	phaseEnforcer *PhaseEnforcer
 	budgetWarned  []bool
@@ -873,7 +961,7 @@ func (st *loopState) iterate(turn *activity.Turn, messages []llms.MessageContent
 	iterOpts := resolveIterOpts(st.callOpts, st.cfg.ForceFirstToolCall, i)
 	messages = fitContextWindow(ctx, st.llm, messages, iterOpts)
 	iterStart := time.Now()
-	response, err := retryGenerateContent(ctx, st.llm, messages, iterOpts, st.cfg.MaxRetries)
+	response, err := retryGenerateContent(ctx, st.llm, providerMessages(st.cfg.Provider, messages), iterOpts, st.cfg.MaxRetries)
 	iterDuration := time.Since(iterStart)
 	if err := validateResponse(ctx, response, err, iterDuration); err != nil {
 		turn.Fail("generate", err)
@@ -883,57 +971,60 @@ func (st *loopState) iterate(turn *activity.Turn, messages []llms.MessageContent
 	countIteration(m)
 
 	mergedContent, mergedToolCalls := mergeChoices(ctx, response.Choices, m)
+	mergedThinking := extractThinkingParts(response.Choices)
 	turn.Record(turnResult(response.Choices, mergedContent, len(mergedToolCalls)))
 	st.lastContent = cmp.Or(mergedContent, st.lastContent)
 	if len(mergedToolCalls) == 0 {
 		if st.nudge.allow(st.cfg.TextNudges, mergedContent, i+1 < st.maxIter) {
 			logging.InfoContext(ctx, "model replied without a tool call in %s; asking it to continue or finish (nudge %d of %d)", iterDuration.Round(time.Millisecond), st.nudge.used, st.cfg.TextNudges)
-			messages = append(messages,
-				llms.MessageContent{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextPart(mergedContent)}},
-				llms.MessageContent{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextPart(textNudgeMessage)}},
-			)
+			messages = appendAIMessage(messages, mergedContent, mergedThinking)
+			messages = appendFeedback(st.llm, messages, textNudgeMessage)
 			return messages, stepResult{kind: stepNext}
 		}
 		logging.InfoContext(ctx, "model returned final response in %s (no tool calls)", iterDuration.Round(time.Millisecond))
+		messages = appendAIMessage(messages, mergedContent, mergedThinking)
 		return messages, stepResult{kind: stepDone, content: mergedContent}
 	}
 	st.nudge.pending = false
 	logToolTurn(ctx, mergedContent, len(mergedToolCalls), iterDuration)
-	return st.runTools(ctx, messages, mergedContent, mergedToolCalls, i)
+	return st.runTools(ctx, messages, mergedContent, mergedThinking, mergedToolCalls, i)
 }
 
 // runTools executes one iteration's tool calls and applies the loop's
 // post-execution checks, nudges and compaction.
-func (st *loopState) runTools(ctx context.Context, messages []llms.MessageContent, mergedContent string, mergedToolCalls []llms.ToolCall, i int) ([]llms.MessageContent, stepResult) {
+func (st *loopState) runTools(ctx context.Context, messages []llms.MessageContent, mergedContent string, mergedThinking []llms.ThinkingContent, mergedToolCalls []llms.ToolCall, i int) ([]llms.MessageContent, stepResult) {
 	m := st.cfg.Metrics
+	if updated, result, answered := st.answerBlocked(ctx, messages, mergedContent, mergedToolCalls, mergedThinking...); answered {
+		st.repeat = RepeatTracker{}
+		return updated, result
+	}
 	st.repeat.Update(mergedToolCalls)
 	if st.repeat.Exceeded() {
 		if st.repeatNudges < st.cfg.RepeatNudges {
 			st.repeatNudges++
 			logging.InfoContext(ctx, "model called %s %d times in a row; answering without running it and telling it to move on (repeat nudge %d of %d)", st.repeat.LastName, st.repeat.Count, st.repeatNudges, st.cfg.RepeatNudges)
-			messages = appendToolCallMessage(messages, mergedContent, mergedToolCalls, ctx)
+			messages = appendToolCallMessage(messages, mergedContent, mergedToolCalls, ctx, mergedThinking...)
 			messages = appendToolResults(messages, mergedToolCalls, repeatNudgeMessage, st.cfg.SplitToolResults)
+			st.blockCalls(mergedToolCalls)
 			st.repeat = RepeatTracker{}
 			return messages, stepResult{kind: stepNext}
 		}
 		logging.InfoContext(ctx, "model called %s %d times in a row, breaking tool loop", st.repeat.LastName, st.repeat.Count)
 		return messages, stepResult{kind: stepBreak}
 	}
-	if updated, result, answered := st.answerBlocked(ctx, messages, mergedContent, mergedToolCalls); answered {
-		return updated, result
-	}
 
 	// Edit deadline: instead of stopping immediately, enter a grace period
 	// with reads blocked so the model can still make edits.
+	var deadlineNotice string
 	if checkEditDeadline(ctx, st.editEnforcer, mergedToolCalls) {
-		stop, updated := st.grace.handleEditDeadline(ctx, messages)
-		messages = updated
+		var stop bool
+		stop, deadlineNotice = st.grace.handleEditDeadline(ctx)
 		if stop {
 			return messages, stepResult{kind: stepStop, err: ErrEditDeadlineReached}
 		}
 	}
 
-	messages = appendToolCallMessage(messages, mergedContent, mergedToolCalls, ctx)
+	messages = appendToolCallMessage(messages, mergedContent, mergedToolCalls, ctx, mergedThinking...)
 
 	// Snapshot cache size before execution to detect new file reads.
 	cacheSizeBefore := readCacheSize(ctx)
@@ -941,13 +1032,20 @@ func (st *loopState) runTools(ctx context.Context, messages []llms.MessageConten
 	messages = executeToolCalls(ctx, messages, mergedToolCalls, st.handlers, st.cfg.SplitToolResults)
 
 	postResult := trackPostExecution(ctx, messages, mergedToolCalls, st.editEnforcer, st.phaseEnforcer, &st.loopDetector, st.grace, cacheSizeBefore)
+	if deadlineNotice != "" {
+		messages = appendFeedback(st.llm, messages, deadlineNotice)
+	}
+	if postResult.edited {
+		st.blocked = nil
+	}
 	if postResult.stuck {
 		if st.repeatNudges < st.cfg.RepeatNudges {
 			st.repeatNudges++
 			logging.InfoContext(ctx, "loop detected: agent repeating identical tool calls with same results; telling it to move on (repeat nudge %d of %d)", st.repeatNudges, st.cfg.RepeatNudges)
-			messages = append(messages, llms.MessageContent{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextPart(loopNudgeMessage)}})
+			messages = appendFeedback(st.llm, messages, loopNudgeMessage)
 			st.loopDetector = LoopDetector{}
-			st.blocked = blockedCall{key: callsKey(mergedToolCalls)}
+			st.blockCalls(mergedToolCalls)
+			st.repeat = RepeatTracker{}
 			return messages, stepResult{kind: stepNext}
 		}
 		logging.InfoContext(ctx, "loop detected: agent repeating identical tool calls with same results, stopping")
@@ -963,9 +1061,9 @@ func (st *loopState) runTools(ctx context.Context, messages []llms.MessageConten
 	// Skip phase nudge when the agent read new files — that's
 	// discovery progress, not a read loop.
 	if !postResult.newFilesRead {
-		messages = injectPhaseNudge(ctx, st.phaseEnforcer, toolNames, messages, i)
+		messages = injectPhaseNudge(ctx, st.llm, st.phaseEnforcer, toolNames, messages, i)
 	}
-	messages = injectBudgetWarnings(ctx, m, st.budgetWarned, messages)
+	messages = injectBudgetWarnings(ctx, st.llm, m, st.budgetWarned, messages)
 	messages = rollingCompact(ctx, messages, i)
 	messages = compactMessages(ctx, messages, m)
 	return messages, stepResult{kind: stepNext}
@@ -1034,16 +1132,15 @@ func validateResponse(ctx context.Context, resp *llms.ContentResponse, err error
 }
 
 // extractToolResults pulls tool call IDs and their result content from the
-// last message in the conversation (which should be the tool-result message).
+// trailing tool-result message(s) of the conversation, covering both batched
+// and SplitToolResults layouts.
 func extractToolResults(messages []llms.MessageContent) map[string]string {
 	results := make(map[string]string)
-	if len(messages) == 0 {
-		return results
-	}
-	last := messages[len(messages)-1]
-	for _, part := range last.Parts {
-		if tcr, ok := part.(llms.ToolCallResponse); ok {
-			results[tcr.ToolCallID] = tcr.Content
+	for idx := len(messages) - 1; idx >= 0 && messages[idx].Role == llms.ChatMessageTypeTool; idx-- {
+		for _, part := range messages[idx].Parts {
+			if tcr, ok := part.(llms.ToolCallResponse); ok {
+				results[tcr.ToolCallID] = tcr.Content
+			}
 		}
 	}
 	return results
@@ -1131,6 +1228,94 @@ func mergeChoices(ctx context.Context, choices []*llms.ContentChoice, m *metrics
 	return content, toolCalls
 }
 
+// extractThinkingParts collects reasoning blocks from response choices so
+// assistant turns retain their thinking across subsequent requests and
+// transcripts. Signed ThinkingContent blocks from ch.Parts take precedence so
+// signatures survive intact; otherwise ch.ReasoningContent is wrapped.
+func extractThinkingParts(choices []*llms.ContentChoice) []llms.ThinkingContent {
+	var out []llms.ThinkingContent
+	for _, ch := range choices {
+		if ch == nil {
+			continue
+		}
+		foundInParts := false
+		for _, p := range ch.Parts {
+			if tc, ok := p.(llms.ThinkingContent); ok && (tc.Thinking != "" || tc.Signature != "") {
+				out = append(out, tc)
+				foundInParts = true
+			}
+		}
+		if !foundInParts && ch.ReasoningContent != "" {
+			out = append(out, llms.ThinkingContent{Thinking: ch.ReasoningContent})
+		}
+	}
+	return out
+}
+
+// providerMessages filters out ThinkingContent parts that a non-Ollama
+// LangChain provider cannot serialize on outbound requests (openai/googleai
+// do not map ThinkingContent, and anthropic rejects unsigned thinking blocks
+// replayed across providers). Only Ollama receives every thinking part and
+// only anthropic keeps signed ones; any other provider, including an unset
+// one, gets none. Transcript persistence keeps the unfiltered messages.
+func providerMessages(provider string, messages []llms.MessageContent) []llms.MessageContent {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "ollama" {
+		return messages
+	}
+	keepSigned := p == "anthropic"
+	var out []llms.MessageContent
+	for i, msg := range messages {
+		filtered, changed := filterThinkingParts(msg.Parts, keepSigned)
+		if !changed {
+			if out != nil {
+				out = append(out, msg)
+			}
+			continue
+		}
+		if out == nil {
+			out = make([]llms.MessageContent, 0, len(messages))
+			out = append(out, messages[:i]...)
+		}
+		if len(filtered) > 0 {
+			out = append(out, llms.MessageContent{Role: msg.Role, Parts: filtered})
+		}
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
+func filterThinkingParts(parts []llms.ContentPart, keepSigned bool) ([]llms.ContentPart, bool) {
+	var out []llms.ContentPart
+	changed := false
+	for i, part := range parts {
+		drop := false
+		switch pt := part.(type) {
+		case llms.ThinkingContent:
+			drop = !keepSigned || pt.Signature == ""
+		case llms.RedactedThinkingContent:
+			drop = !keepSigned
+		}
+		if !drop {
+			if changed {
+				out = append(out, part)
+			}
+			continue
+		}
+		if !changed {
+			changed = true
+			out = make([]llms.ContentPart, 0, len(parts)-1)
+			out = append(out, parts[:i]...)
+		}
+	}
+	if !changed {
+		return parts, false
+	}
+	return out, true
+}
+
 func extractTokenValue(gi map[string]any, keys []string) int64 {
 	for _, key := range keys {
 		if v, ok := gi[key]; ok {
@@ -1166,22 +1351,18 @@ func toInt64(v any) int64 {
 
 func finishToolLoop(ctx context.Context, llm llms.Model, messages []llms.MessageContent, lastContent string, maxIter int, m *metrics.Metrics, callOpts []llms.CallOption, maxRetries int) (string, error) {
 	budgetExceeded := m != nil && m.BudgetExceeded()
+	provider := activity.RecorderFrom(ctx).Provider
+	history := slices.Clip(messages)
 
 	if budgetExceeded {
 		logging.InfoContext(ctx, "budget exceeded - making final summary call with tool_choice=none")
-		messages = append(messages, llms.MessageContent{
-			Role:  llms.ChatMessageTypeHuman,
-			Parts: []llms.ContentPart{llms.TextPart("Your cost budget has been exhausted. Produce your final structured output now. Do NOT request any tool calls.")},
-		})
+		messages = appendFeedback(llm, messages, "Your cost budget has been exhausted. Produce your final structured output now. Do NOT request any tool calls.")
 	} else {
 		logging.InfoContext(ctx, "tool loop ended after %d iterations, requesting final response with tool_choice=none", maxIter)
 		// Inject a message telling the model to produce its final output.
 		// Without this, the model often returns empty content because it was
 		// planning to continue working.
-		messages = append(messages, llms.MessageContent{
-			Role:  llms.ChatMessageTypeHuman,
-			Parts: []llms.ContentPart{llms.TextPart("You have reached the maximum number of tool-calling iterations. Produce your final structured output now based on all the data you have collected. Do NOT request any tool calls.")},
-		})
+		messages = appendFeedback(llm, messages, "You have reached the maximum number of tool-calling iterations. Produce your final structured output now based on all the data you have collected. Do NOT request any tool calls.")
 	}
 
 	finalOpts := make([]llms.CallOption, len(callOpts), len(callOpts)+1)
@@ -1192,7 +1373,7 @@ func finishToolLoop(ctx context.Context, llm llms.Model, messages []llms.Message
 	defer turn.End()
 	ctx = turn.Context()
 	messages = fitContextWindow(ctx, llm, messages, finalOpts)
-	response, err := retryGenerateContent(ctx, llm, messages, finalOpts, maxRetries)
+	response, err := retryGenerateContent(ctx, llm, providerMessages(provider, messages), finalOpts, maxRetries)
 	recordFinalTurn(turn, response, err)
 	if err == nil && response != nil && len(response.Choices) > 0 {
 		if m != nil {
@@ -1201,6 +1382,7 @@ func finishToolLoop(ctx context.Context, llm llms.Model, messages []llms.Message
 		}
 		if response.Choices[0].Content != "" {
 			logging.InfoContext(ctx, "final call produced response (%d bytes)", len(response.Choices[0].Content))
+			persistTranscript(ctx, appendAIMessage(history, response.Choices[0].Content, extractThinkingParts(response.Choices)))
 			if budgetExceeded {
 				return response.Choices[0].Content, metrics.ErrBudgetExceeded
 			}
@@ -1280,14 +1462,39 @@ func buildInitialMessages(systemPrompt, userPrompt string, useCacheControl bool)
 	return messages
 }
 
-func appendToolCallMessage(messages []llms.MessageContent, textContent string, toolCalls []llms.ToolCall, ctx context.Context) []llms.MessageContent {
-	toolNames := make([]string, 0, len(toolCalls))
-	// Tool calls MUST come first in the parts list.  The langchaingo Anthropic
-	// provider's handleAIMessage only inspects Parts[0] to decide the message
-	// type; if Parts[0] is TextContent it creates a text-only assistant message
-	// and drops all tool_use blocks, causing a tool_use_id mismatch error on
-	// the next API call.  Placing tool calls first ensures they are preserved.
+// appendAIMessage appends a tool-less assistant message carrying any reasoning
+// and text content. When both are empty, messages is returned unchanged.
+func appendAIMessage(messages []llms.MessageContent, textContent string, thinking []llms.ThinkingContent) []llms.MessageContent {
 	var parts []llms.ContentPart
+	for _, th := range thinking {
+		if th.Thinking != "" || th.Signature != "" {
+			parts = append(parts, th)
+		}
+	}
+	if textContent != "" {
+		parts = append(parts, llms.TextContent{Text: textContent})
+	}
+	if len(parts) == 0 {
+		return messages
+	}
+	return append(messages, llms.MessageContent{
+		Role:  llms.ChatMessageTypeAI,
+		Parts: parts,
+	})
+}
+
+func appendToolCallMessage(messages []llms.MessageContent, textContent string, toolCalls []llms.ToolCall, ctx context.Context, thinking ...llms.ThinkingContent) []llms.MessageContent {
+	toolNames := make([]string, 0, len(toolCalls))
+	// Thinking blocks (when present) come first, followed by tool calls and
+	// text content, matching both Anthropic's signed-thinking block order and
+	// Ollama's assistant message fields while keeping non-thinking messages
+	// identical to before.
+	var parts []llms.ContentPart
+	for _, th := range thinking {
+		if th.Thinking != "" || th.Signature != "" {
+			parts = append(parts, th)
+		}
+	}
 	for _, toolCall := range toolCalls {
 		if toolCall.FunctionCall != nil && toolCall.FunctionCall.Name != "" {
 			toolNames = append(toolNames, toolCall.FunctionCall.Name)
@@ -1308,6 +1515,93 @@ func appendToolCallMessage(messages []llms.MessageContent, textContent string, t
 		Role:  llms.ChatMessageTypeAI,
 		Parts: parts,
 	})
+}
+
+// hasNilFunctionCall reports whether any call in calls lacks a FunctionCall.
+func hasNilFunctionCall(calls []llms.ToolCall) bool {
+	for _, tc := range calls {
+		if tc.FunctionCall == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveCalls returns the deduplicated prefix of calls (up to
+// maxToolCallsPerTurn distinct calls) that executeToolCalls will run.
+func effectiveCalls(calls []llms.ToolCall) []llms.ToolCall {
+	seen := make(map[string]bool, min(len(calls), maxToolCallsPerTurn))
+	out := make([]llms.ToolCall, 0, min(len(calls), maxToolCallsPerTurn))
+	for _, tc := range calls {
+		if tc.FunctionCall == nil {
+			continue
+		}
+		sig := tc.FunctionCall.Name + ":" + tc.FunctionCall.Arguments
+		if seen[sig] {
+			continue
+		}
+		if len(out) >= maxToolCallsPerTurn {
+			break
+		}
+		seen[sig] = true
+		out = append(out, tc)
+	}
+	return out
+}
+
+// describeToolCall formats a concise tool(summary) label for skipped-call
+// tool feedback.
+func describeToolCall(tc llms.ToolCall) string {
+	if tc.FunctionCall == nil {
+		return "unknown"
+	}
+	name := tc.FunctionCall.Name
+	if summary := toolArgsSummary(name, tc.FunctionCall.Arguments); summary != "" {
+		return fmt.Sprintf("%s (%s)", name, summary)
+	}
+	return name
+}
+
+// planToolCalls filters intra-turn duplicate calls and caps distinct executed
+// calls at maxToolCallsPerTurn, populating skipped ToolCallResponses naming
+// every skipped call so tool-call/tool-result pairing stays 1-to-1.
+func planToolCalls(ctx context.Context, toolCalls []llms.ToolCall) ([]llms.ContentPart, []int) {
+	parts := make([]llms.ContentPart, len(toolCalls))
+	runIndices := make([]int, 0, min(len(toolCalls), maxToolCallsPerTurn))
+	seen := make(map[string]bool, min(len(toolCalls), maxToolCallsPerTurn))
+	var skippedDups, skippedCap []string
+
+	for i, tc := range toolCalls {
+		if tc.FunctionCall == nil {
+			runIndices = append(runIndices, i)
+			continue
+		}
+		sig := tc.FunctionCall.Name + ":" + tc.FunctionCall.Arguments
+		label := describeToolCall(tc)
+		switch {
+		case seen[sig]:
+			skippedDups = append(skippedDups, label)
+			parts[i] = llms.ToolCallResponse{
+				ToolCallID: tc.ID,
+				Name:       tc.FunctionCall.Name,
+				Content:    fmt.Sprintf("%s Not run: identical call %s already ran earlier in this turn.", skippedDuplicatePrefix, label),
+			}
+		case len(runIndices) >= maxToolCallsPerTurn:
+			skippedCap = append(skippedCap, label)
+			parts[i] = llms.ToolCallResponse{
+				ToolCallID: tc.ID,
+				Name:       tc.FunctionCall.Name,
+				Content:    fmt.Sprintf("%s Not run: turn exceeded the %d-tool-call limit; skipped %s. Issue remaining distinct calls on a later turn if still needed.", skippedTurnLimitPrefix, maxToolCallsPerTurn, label),
+			}
+		default:
+			seen[sig] = true
+			runIndices = append(runIndices, i)
+		}
+	}
+	if len(skippedDups) > 0 || len(skippedCap) > 0 {
+		logging.InfoContext(ctx, "skipped %d duplicate and %d over-limit tool call(s) in turn (cap=%d)", len(skippedDups), len(skippedCap), maxToolCallsPerTurn)
+	}
+	return parts, runIndices
 }
 
 // serialTools are tools that must not run concurrently because they
@@ -1332,13 +1626,14 @@ func executeToolCalls(ctx context.Context, messages []llms.MessageContent, toolC
 	// When splitResults is set (OpenAI chat completions), emit one message
 	// per tool result instead — chat-completions rejects multi-part
 	// role:"tool" messages.
-	parts := make([]llms.ContentPart, len(toolCalls))
+	parts, runIndices := planToolCalls(ctx, toolCalls)
 
-	// Determine if we can parallelize: only when there are multiple calls
-	// and none of them are serial (state-mutating) tools.
-	canParallelize := len(toolCalls) > 1
+	// Determine if we can parallelize: only when there are multiple runnable
+	// calls and none of them are serial (state-mutating) tools.
+	canParallelize := len(runIndices) > 1
 	if canParallelize {
-		for _, tc := range toolCalls {
+		for _, idx := range runIndices {
+			tc := toolCalls[idx]
 			if tc.FunctionCall != nil && serialTools[tc.FunctionCall.Name] {
 				canParallelize = false
 				break
@@ -1347,19 +1642,19 @@ func executeToolCalls(ctx context.Context, messages []llms.MessageContent, toolC
 	}
 
 	if canParallelize {
-		logging.InfoContext(ctx, "executing %d tool calls in parallel", len(toolCalls))
+		logging.InfoContext(ctx, "executing %d tool calls in parallel", len(runIndices))
 		var wg sync.WaitGroup
-		wg.Add(len(toolCalls))
-		for i, toolCall := range toolCalls {
-			go func(idx int, tc llms.ToolCall) {
+		wg.Add(len(runIndices))
+		for _, idx := range runIndices {
+			go func(pos int, tc llms.ToolCall) {
 				defer wg.Done()
-				parts[idx] = executeToolCall(ctx, tc, handlers)
-			}(i, toolCall)
+				parts[pos] = executeToolCall(ctx, tc, handlers)
+			}(idx, toolCalls[idx])
 		}
 		wg.Wait()
 	} else {
-		for i, toolCall := range toolCalls {
-			parts[i] = executeToolCall(ctx, toolCall, handlers)
+		for _, idx := range runIndices {
+			parts[idx] = executeToolCall(ctx, toolCalls[idx], handlers)
 		}
 	}
 
@@ -1815,13 +2110,13 @@ func checkReadCache(ctx context.Context, resolvedPath, displayPath string, data 
 	if streak >= cacheHitStreakThreshold {
 		if noEdits {
 			return fmt.Sprintf(
-				"[READ LOOP DETECTED — %d consecutive re-reads of cached files. "+
+				readLoopDetectedPrefix+"%d"+readLoopDetectedStreakSuffix+
 					"File '%s' unchanged since iteration %d (%d lines); its content was already provided. "+
 					"You likely have enough to conclude — move on with what you have.]",
 				streak, displayPath, entry.Iteration, entry.Lines), true
 		}
 		return fmt.Sprintf(
-			"[READ LOOP DETECTED — %d consecutive re-reads of cached files. "+
+			readLoopDetectedPrefix+"%d"+readLoopDetectedStreakSuffix+
 				"Read is disabled until you make an Edit or Write call. "+
 				"File '%s' unchanged since iteration %d (%d lines). "+
 				"Use your notes to write Edit calls NOW.]",

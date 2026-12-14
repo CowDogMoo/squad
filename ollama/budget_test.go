@@ -271,3 +271,65 @@ func TestPromptNearNumCtxWarns(t *testing.T) {
 		})
 	}
 }
+
+// TestContextBudgetCountsOnlyRenderedThinking checks that ContextBudget's
+// estimator and calibration byte counter count assistant reasoning only when
+// Ollama's renderer for that model and think setting will emit it:
+//   - lastUserIdx-gated renderers (such as qwen3) emit Thinking only when
+//     think=true and only on assistant turns after the latest user message, so
+//     a tool-role mid-loop nudge keeps earlier Thinking counted while a new
+//     user message (such as --resume) or think=false drops it;
+//   - preserve_thinking renderers (qwen4, qwen3.8) emit Thinking on every
+//     assistant turn across user boundaries.
+func TestContextBudgetCountsOnlyRenderedThinking(t *testing.T) {
+	t.Parallel()
+	thinking := strings.Repeat("r", 2500) // 1000 tokens at defaultBytesPerToken=2.5
+	baseLoop := []llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextPart("inspect")}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ThinkingContent{Thinking: thinking},
+			llms.ToolCall{ID: "c1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}},
+		}},
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
+			llms.ToolCallResponse{ToolCallID: "c1", Name: "Bash", Content: "widget.go\n[CONTINUE OR FINISH]"},
+		}},
+	}
+	noThinkingLoop := []llms.MessageContent{
+		baseLoop[0],
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ToolCall{ID: "c1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "Bash", Arguments: `{"command":"ls"}`}},
+		}},
+		baseLoop[2],
+	}
+
+	_, qwen3ThinkEst := New("http://x", "qwen3", 65536, WithThink(true)).ContextBudget()
+	_, qwen3OffEst := New("http://x", "qwen3", 65536, WithThink(false)).ContextBudget()
+	_, qwen4ThinkEst := New("http://x", "qwen4:35b-a3b", 65536, WithThink(true)).ContextBudget()
+
+	// Active tool loop (only leading user turn + tool-role feedback): both
+	// qwen3 (think=true) and qwen4 render and count the 1000 tokens of thinking.
+	if diff := qwen3ThinkEst(baseLoop) - qwen3ThinkEst(noThinkingLoop); diff != 1000 {
+		t.Fatalf("qwen3 think=true active-loop thinking delta = %d tokens, want 1000", diff)
+	}
+	if diff := qwen4ThinkEst(baseLoop) - qwen4ThinkEst(noThinkingLoop); diff != 1000 {
+		t.Fatalf("qwen4 think=true active-loop thinking delta = %d tokens, want 1000", diff)
+	}
+	// With thinking off on qwen3, Ollama does not render Thinking.
+	if diff := qwen3OffEst(baseLoop) - qwen3OffEst(noThinkingLoop); diff != 0 {
+		t.Fatalf("qwen3 think=false thinking delta = %d tokens, want 0", diff)
+	}
+
+	// After a genuine user message (such as a --resume wrap-up prompt), qwen3
+	// drops prior turns' Thinking while qwen4's preserve_thinking renderer
+	// still renders and pays for it.
+	wrapUp := llms.MessageContent{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextPart("wrap up")}}
+	resumedWithThinking := append(append([]llms.MessageContent(nil), baseLoop...), wrapUp)
+	resumedWithoutThinking := append(append([]llms.MessageContent(nil), noThinkingLoop...), wrapUp)
+
+	if diff := qwen3ThinkEst(resumedWithThinking) - qwen3ThinkEst(resumedWithoutThinking); diff != 0 {
+		t.Fatalf("qwen3 post-user thinking delta = %d tokens, want 0", diff)
+	}
+	if diff := qwen4ThinkEst(resumedWithThinking) - qwen4ThinkEst(resumedWithoutThinking); diff != 1000 {
+		t.Fatalf("qwen4 post-user thinking delta = %d tokens, want 1000", diff)
+	}
+}

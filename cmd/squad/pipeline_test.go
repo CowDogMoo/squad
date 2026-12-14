@@ -1097,19 +1097,22 @@ func TestBuildComposedRunOptsEditsOptional(t *testing.T) {
 
 // stageProbe is a fake Ollama server playing a stage agent that only probes:
 // it reads a different missing file on each of its first probes requests,
-// then answers. It records how many user messages each request carried.
+// then answers. It records user-message counts and whether each request
+// carried a phase nudge in its tool feedback.
 type stageProbe struct {
 	probes int
 
 	mu           sync.Mutex
 	calls        int
 	userMessages []int
+	sawNudge     []bool
 }
 
 func (p *stageProbe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Messages []struct {
-			Role string `json:"role"`
+			Role    string `json:"role"`
+			Content string `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1117,14 +1120,19 @@ func (p *stageProbe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	users := 0
+	nudged := false
 	for _, m := range req.Messages {
 		if m.Role == "user" {
 			users++
+		}
+		if strings.Contains(m.Content, "[PROGRESS CHECK]") {
+			nudged = true
 		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.userMessages = append(p.userMessages, users)
+	p.sawNudge = append(p.sawNudge, nudged)
 	p.calls++
 
 	message := map[string]any{"role": "assistant", "content": "done"}
@@ -1203,9 +1211,12 @@ func TestComposedStageEditsOptional(t *testing.T) {
 
 			probe.mu.Lock()
 			defer probe.mu.Unlock()
-			last := probe.userMessages[len(probe.userMessages)-1]
-			if nudged := last > 1; nudged != tt.wantNudged {
-				t.Fatalf("the stage's last request carries %d user messages; nudged = %v, want %v", last, nudged, tt.wantNudged)
+			lastUsers := probe.userMessages[len(probe.userMessages)-1]
+			if lastUsers != 1 {
+				t.Fatalf("the stage's last request carries %d user messages, want 1", lastUsers)
+			}
+			if nudged := probe.sawNudge[len(probe.sawNudge)-1]; nudged != tt.wantNudged {
+				t.Fatalf("the stage's last request nudged = %v, want %v", nudged, tt.wantNudged)
 			}
 		})
 	}

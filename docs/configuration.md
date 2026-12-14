@@ -636,7 +636,12 @@ default: a thinking model such as qwen3 otherwise spends minutes, and often
 its whole output budget, reasoning before each tool call. With it on, squad
 gives the reply a quarter of `num_ctx` instead of an eighth, so the reasoning
 cannot use the whole reply, and waits up to 60 minutes for each reply instead
-of 30, since a longer reply takes longer to generate. A model that cannot
+of 30, since a longer reply takes longer to generate. squad sends each
+turn's reasoning back to the model on later turns, sends mid-loop nudges as
+tool messages so templates that drop reasoning before the latest user message
+keep it, and saves the reasoning in `transcript.json` so `--resume` replays
+it. Whether earlier reasoning reaches the prompt still depends on the
+model's Ollama template. A model that cannot
 think rejects `think: true`, and the run fails with Ollama's error. If a turn
 comes back with no text and no tool call, squad retries once with thinking
 off and a nudge, then fails with an error that names the cause.

@@ -34,6 +34,9 @@ type transcriptPart struct {
 	Type string `json:"type"`
 	// Text is set for type "text".
 	Text string `json:"text,omitempty"`
+	// Thinking fields, set for type "thinking".
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
 	// Tool-call fields, set for type "tool_call".
 	ID       string `json:"id,omitempty"`
 	ToolType string `json:"tool_type,omitempty"`
@@ -46,6 +49,7 @@ type transcriptPart struct {
 
 const (
 	partKindText         = "text"
+	partKindThinking     = "thinking"
 	partKindToolCall     = "tool_call"
 	partKindToolResponse = "tool_response"
 )
@@ -118,6 +122,14 @@ func encodeParts(parts []llms.ContentPart) []transcriptPart {
 		switch p := part.(type) {
 		case llms.TextContent:
 			out = append(out, transcriptPart{Type: partKindText, Text: p.Text})
+		case llms.ThinkingContent:
+			if p.Thinking != "" || p.Signature != "" {
+				out = append(out, transcriptPart{
+					Type:      partKindThinking,
+					Thinking:  p.Thinking,
+					Signature: p.Signature,
+				})
+			}
 		case llms.ToolCall:
 			tp := transcriptPart{Type: partKindToolCall, ID: p.ID, ToolType: p.Type}
 			if p.FunctionCall != nil {
@@ -147,6 +159,11 @@ func decodeParts(parts []transcriptPart) []llms.ContentPart {
 		switch p.Type {
 		case partKindText:
 			out = append(out, llms.TextContent{Text: p.Text})
+		case partKindThinking:
+			out = append(out, llms.ThinkingContent{
+				Thinking:  p.Thinking,
+				Signature: p.Signature,
+			})
 		case partKindToolCall:
 			out = append(out, llms.ToolCall{
 				ID:           p.ID,
@@ -167,6 +184,12 @@ func decodeParts(parts []transcriptPart) []llms.ContentPart {
 // splicePriorMessages inserts replayed prior turns between the freshly built
 // system message and the new user prompt, yielding
 // [system?, ...prior, newUser] — the order stateless provider APIs expect.
+// The trailing user prompt is genuinely required on --resume so the resumed
+// pass can deliver its new instructions (such as a wrap-up prompt). On Ollama,
+// renderers that strip assistant thinking before the latest user turn (qwen3,
+// qwen3.5, deepseek, gemma4, lfm3, nemotron) drop prior turns' rendered
+// <think> blocks across that boundary, while preserve_thinking renderers
+// (qwen4, qwen3.8, glm-4.7, mimo) keep them and pay their prompt-token cost.
 func splicePriorMessages(initial, prior []llms.MessageContent) []llms.MessageContent {
 	if len(prior) == 0 {
 		return initial

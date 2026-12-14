@@ -18,6 +18,7 @@ import (
 	"github.com/cowdogmoo/squad/agent"
 	"github.com/cowdogmoo/squad/logging"
 	"github.com/cowdogmoo/squad/ollama"
+	"github.com/cowdogmoo/squad/session"
 )
 
 // probeMessage is the part of an Ollama chat message the fake model reads.
@@ -528,4 +529,162 @@ func TestOllamaExplicitMaxTokensCapsTheReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// recordedChatMsg captures the wire fields of one /api/chat message.
+type recordedChatMsg struct {
+	Role      string          `json:"role"`
+	Content   string          `json:"content"`
+	Thinking  string          `json:"thinking"`
+	ToolCalls json.RawMessage `json:"tool_calls"`
+}
+
+// TestOllamaReasoningRoundTripSurvivesNudgeAndResume exercises the full
+// InvokeModel -> RunWithTools -> ollama.LLM -> transcript path with thinking
+// enabled:
+//  1. Turn 2's /api/chat request carries Turn 1's reasoning in "thinking".
+//  2. A mid-loop text nudge on Turn 2 uses a tool-role message (no user-role
+//     message after Turn 1) and Turn 3 carries both Turn 1 and Turn 2 reasoning.
+//  3. A --resume session loads transcript.json and sends all prior turns'
+//     reasoning back to Ollama ahead of the resumed user prompt.
+func TestOllamaReasoningRoundTripSurvivesNudgeAndResume(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	workDir := t.TempDir()
+	writeProbeFile(t, workDir, "widget.txt", "widget-alpha-42\n")
+
+	var (
+		mu       sync.Mutex
+		requests [][]recordedChatMsg
+	)
+	replies := []string{
+		`{"model":"qwen4:35b-a3b","message":{"role":"assistant","content":"","thinking":"Step 1: read widget.txt to inspect the value.","tool_calls":[{"id":"call-1","function":{"name":"Read","arguments":{"path":"widget.txt"}}}]},"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":30}`,
+		`{"model":"qwen4:35b-a3b","message":{"role":"assistant","content":"Let me double-check the widget note before concluding.","thinking":"Step 2: I see widget-alpha-42; planning final check."},"done":true,"done_reason":"stop","prompt_eval_count":140,"eval_count":25}`,
+		`{"model":"qwen4:35b-a3b","message":{"role":"assistant","content":"Initial pass complete: widget-alpha-42.","thinking":"Step 3: ready to report widget-alpha-42."},"done":true,"done_reason":"stop","prompt_eval_count":180,"eval_count":20}`,
+		`{"model":"qwen4:35b-a3b","message":{"role":"assistant","content":"Wrap-up summary: widget-alpha-42.","thinking":"Step 4: summarizing prior pass from replayed context."},"done":true,"done_reason":"stop","prompt_eval_count":220,"eval_count":20}`,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []recordedChatMsg `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		idx := len(requests)
+		requests = append(requests, body.Messages)
+		mu.Unlock()
+		if idx >= len(replies) {
+			http.Error(w, "unexpected extra request", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(replies[idx]))
+	}))
+	defer srv.Close()
+
+	logger, err := session.New(workDir, workDir, "probe", "ollama", "qwen4:35b-a3b", "Inspect widget.txt")
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+	ctx := session.WithLogger(context.Background(), logger)
+
+	run1Opts := &RunOptions{
+		Provider: "ollama", Model: "qwen4:35b-a3b", BaseURL: srv.URL,
+		NumCtx: 65536, OllamaThink: true, TextNudges: 1, RepeatNudges: 1,
+		MaxIterations: 5, MaxIterationsExplicit: true, EditsOptional: true,
+	}
+	bundle1 := &agent.Bundle{System: "You inspect files.", User: "Inspect widget.txt.", WorkDir: workDir}
+	out1, _, err := InvokeModel(ctx, run1Opts, bundle1)
+	if err != nil {
+		t.Fatalf("run 1 InvokeModel() error = %v", err)
+	}
+	if out1 != "Initial pass complete: widget-alpha-42." {
+		t.Fatalf("run 1 output = %q", out1)
+	}
+
+	// Resume the same session with a wrap-up prompt.
+	run2Opts := &RunOptions{
+		Provider: "ollama", Model: "qwen4:35b-a3b", BaseURL: srv.URL,
+		NumCtx: 65536, OllamaThink: true, ResumeID: logger.SessionID(),
+		MaxIterations: 3, MaxIterationsExplicit: true, EditsOptional: true,
+	}
+	bundle2 := &agent.Bundle{System: "You inspect files.", User: "Write a one-line wrap-up.", WorkDir: workDir}
+	out2, _, err := InvokeModel(ctx, run2Opts, bundle2)
+	if err != nil {
+		t.Fatalf("resume InvokeModel() error = %v", err)
+	}
+	if out2 != "Wrap-up summary: widget-alpha-42." {
+		t.Fatalf("resume output = %q", out2)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assertRecordedReasoningRoundTrip(t, requests)
+}
+
+func assertRecordedReasoningRoundTrip(t *testing.T, requests [][]recordedChatMsg) {
+	t.Helper()
+	if len(requests) != 4 {
+		t.Fatalf("captured %d /api/chat requests, want 4", len(requests))
+	}
+
+	// Request 2 (Turn 2): must carry Turn 1's reasoning on the assistant turn.
+	if got := assistantThinkings(requests[1]); len(got) != 1 || got[0] != "Step 1: read widget.txt to inspect the value." {
+		t.Fatalf("turn 2 assistant thinkings = %#v", got)
+	}
+
+	// Request 3 (Turn 3, after TextNudges=1 fired): must have NO user-role
+	// message after Turn 1 (index 1), and carry both Turn 1 & Turn 2 reasoning.
+	for i, m := range requests[2] {
+		if i > 1 && m.Role == "user" {
+			t.Fatalf("turn 3 contains mid-loop user message at index %d: %+v", i, m)
+		}
+	}
+	wantTurn3 := []string{
+		"Step 1: read widget.txt to inspect the value.",
+		"Step 2: I see widget-alpha-42; planning final check.",
+	}
+	if got := assistantThinkings(requests[2]); !equalStrings(got, wantTurn3) {
+		t.Fatalf("turn 3 assistant thinkings = %#v, want %#v", got, wantTurn3)
+	}
+
+	// Request 4 (Resumed pass): must restore all three prior assistant turns'
+	// reasoning from transcript.json before the trailing wrap-up user prompt.
+	wantResume := []string{
+		"Step 1: read widget.txt to inspect the value.",
+		"Step 2: I see widget-alpha-42; planning final check.",
+		"Step 3: ready to report widget-alpha-42.",
+	}
+	if got := assistantThinkings(requests[3]); !equalStrings(got, wantResume) {
+		t.Fatalf("resumed request assistant thinkings = %#v, want %#v", got, wantResume)
+	}
+	lastMsg := requests[3][len(requests[3])-1]
+	if lastMsg.Role != "user" || lastMsg.Content != "Write a one-line wrap-up." {
+		t.Fatalf("resumed request last message = %+v, want wrap-up user prompt", lastMsg)
+	}
+}
+
+func assistantThinkings(msgs []recordedChatMsg) []string {
+	var out []string
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			out = append(out, m.Thinking)
+		}
+	}
+	return out
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
