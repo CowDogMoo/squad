@@ -50,7 +50,7 @@ require (
 	cloud.google.com/go/iam v1.16.0 // indirect
 	cloud.google.com/go/longrunning v1.6.0 // indirect
 	cloud.google.com/go/vertexai v0.19.0 // indirect
-	dario.cat/mergo v1.0.2 // indirect
+	dario.cat/mergo v1.1.0 // indirect
 	github.com/Microsoft/go-winio v0.6.4 // indirect
 	github.com/ProtonMail/go-crypto v1.5.2 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
