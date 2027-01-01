@@ -145,22 +145,47 @@ func TestQueueCatchupsFiresThroughScheduler(t *testing.T) {
 	}
 
 	var fired atomic.Int32
-	done := make(chan struct{})
-	var once sync.Once
 	fire := func(_ context.Context, _ Entry) (string, error) {
 		fired.Add(1)
-		once.Do(func() { close(done) })
 		return "sess", nil
 	}
-	sched, _ := NewScheduler(store, fire, SchedulerOptions{})
+	sched, err := NewScheduler(store, fire, SchedulerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// QueueCatchups invokes sched.RunNow in a background goroutine, and RunNow
+	// persists the final state file after fire returns. Wait for that final
+	// state write to complete before returning so t.TempDir cleanup cannot race
+	// with SaveState creating or renaming temp files in the state directory.
+	origSink := sched.stateSink
+	done := make(chan struct{})
+	var once sync.Once
+	sched.stateSink = func(r Ref, st *State) error {
+		err := origSink(r, st)
+		if st.LastStatus != StatusRunning {
+			once.Do(func() { close(done) })
+		}
+		return err
+	}
 
 	QueueCatchups(context.Background(), sched, []MissedFire{{Ref: ref, Missed: time.Now()}})
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("catchup fire did not happen")
+	case <-time.After(5 * time.Second):
+		t.Fatal("catchup fire did not finish")
 	}
 	if fired.Load() != 1 {
 		t.Errorf("expected 1 fire, got %d", fired.Load())
+	}
+	st, err := store.LoadState(ref)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if st.LastStatus != StatusOK {
+		t.Errorf("expected final state %q, got %q", StatusOK, st.LastStatus)
+	}
+	if st.LastSessionID != "sess" {
+		t.Errorf("expected session id %q, got %q", "sess", st.LastSessionID)
 	}
 }

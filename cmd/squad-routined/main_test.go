@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"testing"
 	"time"
@@ -21,11 +22,18 @@ func TestRunExitsCleanlyWithNoRoutines(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, ".local", "state"))
 	t.Setenv("HOME", tmp)
 
-	// We need the run() function to return promptly even though it blocks on
-	// signal.NotifyContext. The trick: send ourselves a SIGINT shortly after
-	// run() starts. signal.NotifyContext converts it into a ctx cancel which
-	// daemon.Run respects.
+	// Catch SIGINT in the test before starting run() so an interrupt delivered
+	// before run() reaches signal.NotifyContext can never terminate the test
+	// binary with the default disposition. Go's os/signal broadcasts to all
+	// registered channels, so once run() installs its own NotifyContext handler
+	// the next SIGINT cancels its context and makes run() exit 0.
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, os.Interrupt)
+	defer signal.Stop(guard)
+
 	resetFlagsForTest()
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
 	os.Args = []string{"squad-routined"}
 
 	done := make(chan int, 1)
@@ -33,23 +41,48 @@ func TestRunExitsCleanlyWithNoRoutines(t *testing.T) {
 		done <- run()
 	}()
 
-	// Give the daemon a moment to start up, then signal interrupt.
-	time.Sleep(200 * time.Millisecond)
 	proc, err := os.FindProcess(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := proc.Signal(os.Interrupt); err != nil {
-		t.Fatal(err)
+
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	retry := time.NewTicker(20 * time.Millisecond)
+	defer retry.Stop()
+
+	var (
+		rc         int
+		exited     bool
+		sentSignal bool
+	)
+	for !exited {
+		select {
+		case rc = <-done:
+			exited = true
+			continue
+		case <-retry.C:
+		case <-deadline.C:
+			t.Fatal("run() did not return within 10s after SIGINT")
+		}
+
+		if err := proc.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		sentSignal = true
+
+		select {
+		case <-guard:
+		case <-deadline.C:
+			t.Fatal("SIGINT was not delivered within 10s")
+		}
 	}
 
-	select {
-	case rc := <-done:
-		if rc != 0 {
-			t.Errorf("run() returned %d, expected 0", rc)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("run() did not return within 5s after SIGINT")
+	if rc != 0 {
+		t.Errorf("run() returned %d, expected 0", rc)
+	}
+	if !sentSignal {
+		t.Error("run() returned before SIGINT was sent")
 	}
 }
 
