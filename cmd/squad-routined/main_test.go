@@ -66,36 +66,15 @@ func TestRunExitsCleanlyWithNoRoutines(t *testing.T) {
 			t.Fatal("run() did not return within 10s after SIGINT")
 		}
 
-		// Drain any prior signal so we can confirm the SIGINT we are about to
-		// send is actually delivered before defer signal.Stop(guard) restores
-		// the default disposition.
-		select {
-		case <-guard:
-		default:
-		}
 		if err := proc.Signal(os.Interrupt); err != nil {
 			t.Fatal(err)
 		}
 		sentSignal = true
 
-		gotSig := false
-		for !gotSig && !exited {
-			select {
-			case rc = <-done:
-				exited = true
-			case <-guard:
-				gotSig = true
-			case <-deadline.C:
-				t.Fatal("run() did not return within 10s after SIGINT")
-			}
-		}
-		if exited && !gotSig {
-			// Ensure the in-flight SIGINT we just sent is consumed by guard
-			// before signal.Stop(guard) restores SIG_DFL.
-			select {
-			case <-guard:
-			case <-time.After(200 * time.Millisecond):
-			}
+		select {
+		case <-guard:
+		case <-deadline.C:
+			t.Fatal("SIGINT was not delivered within 10s")
 		}
 	}
 
